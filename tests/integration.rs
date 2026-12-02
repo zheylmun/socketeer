@@ -729,7 +729,7 @@ async fn test_reunite_mismatch_returns_halves() {
         .reunite(tx_b)
         .expect_err("mismatched halves must not reunite");
     // Exercise Display and Error trait impls before consuming err by value.
-    assert!(!err.to_string().is_empty());
+    assert_ne!(err.to_string(), "");
     let _: &dyn std::error::Error = &err;
     let socketeer::ReuniteError { tx: tx_b, rx: rx_a } = err;
     // Both halves survive and reunite with their correct partners.
