@@ -2,6 +2,7 @@
 name = "socketeer"
 version = "0.5.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Simplified websocket client based on Tokio-Tungstenite"
 authors = ["Zach Heylmun <zheylmun@gmail.com>"]
 license = "MIT OR Apache-2.0"
@@ -23,7 +24,7 @@ rmp-serde = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio-tungstenite = { version = "0.29", features = ["native-tls"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 tokio = { version = "1", default-features = false, features = [
     "net",
     "macros",
