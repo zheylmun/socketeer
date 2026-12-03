@@ -38,7 +38,10 @@ async fn test_connection() {
 #[tokio::test]
 async fn test_bad_url() {
     let error: Result<Socketeer<EchoJson>, Error> = Socketeer::connect("Not a URL").await;
-    assert!(matches!(error.unwrap_err(), Error::UrlParse { .. }));
+    let error = error.unwrap_err();
+    assert!(matches!(error, Error::UrlParse { .. }));
+    // The message names the URL; the parse error is its source.
+    assert_eq!(error.to_string(), r#"Failed to parse URL "Not a URL""#);
 }
 
 #[tokio::test]

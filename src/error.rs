@@ -7,7 +7,7 @@ use tokio_tungstenite::tungstenite::Message;
 #[non_exhaustive]
 pub enum Error {
     /// Url Parse Error
-    #[error("Failed to parse URL: {}", 0)]
+    #[error("Failed to parse URL {url:?}")]
     UrlParse {
         /// The URL that failed to parse
         url: String,
