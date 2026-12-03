@@ -40,7 +40,7 @@ async fn main() {
         .unwrap();
     let response = socketeer.next_message().await.unwrap();
     println!("{response:#?}");
-    socketeer.close_connection().await.unwrap();
+    socketeer.close().await.unwrap();
 }
 ```
 
