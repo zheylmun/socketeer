@@ -12,8 +12,8 @@ use tokio_tungstenite::tungstenite::Message;
 use futures::StreamExt;
 use socketeer::{
     CloseReason, Codec, ConnectOptions, ConnectionHandler, EchoControlMessage, Error,
-    HandshakeContext, JsonCodec, NoopHandler, RawCodec, Socketeer, auth_echo_server, echo_server,
-    get_mock_address,
+    HandshakeContext, JsonCodec, Keepalive, KeepaliveMessage, NoopHandler, RawCodec, Socketeer,
+    auth_echo_server, echo_server, get_mock_address,
 };
 
 mod support;
@@ -190,7 +190,7 @@ async fn test_raw_codec_message_roundtrip() {
 #[tokio::test]
 async fn test_disabled_keepalive() {
     let server_address = get_mock_address(echo_server).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let mut socketeer: Socketeer<EchoJson> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
             .await
@@ -949,7 +949,7 @@ async fn test_backpressure_probe_server_delivers_burst_and_marker() {
     // prompts the "alive" marker. Passes on the unmodified loop.
     let server_address = get_mock_address(support::backpressure_probe_server).await;
     let options = ConnectOptions::builder()
-        .keepalive_interval(Some(Duration::from_millis(100)))
+        .keepalive(Keepalive::every(Duration::from_millis(100)))
         .build();
     let mut socketeer: Socketeer<EchoJson, NoopHandler, 16> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
@@ -976,14 +976,15 @@ async fn test_backpressure_probe_server_delivers_burst_and_marker() {
 
 #[tokio::test]
 async fn test_binary_custom_keepalive() {
-    // The widening of the custom keepalive message from Option<String> to
-    // Option<Message> is otherwise unexercised. echo_server silently
+    // A binary keepalive is otherwise unexercised. echo_server silently
     // ignores Binary frames, so the receive queue stays clean and we can
     // verify the connection survives a binary keepalive cycle.
     let server_address = get_mock_address(echo_server).await;
     let options = ConnectOptions::builder()
-        .keepalive_interval(Some(Duration::from_millis(100)))
-        .custom_keepalive_message(Some(Message::Binary(Bytes::from_static(b"keepalive"))))
+        .keepalive(
+            Keepalive::every(Duration::from_millis(100))
+                .message(KeepaliveMessage::Binary(Bytes::from_static(b"keepalive"))),
+        )
         .build();
     let mut socketeer: Socketeer<EchoJson> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
@@ -1009,7 +1010,7 @@ async fn test_backpressure_keeps_protocol_alive() {
     // 800ms — past the server's window — so the marker never comes.
     let server_address = get_mock_address(support::backpressure_probe_server).await;
     let options = ConnectOptions::builder()
-        .keepalive_interval(Some(Duration::from_millis(100)))
+        .keepalive(Keepalive::every(Duration::from_millis(100)))
         .build();
     let mut socketeer: Socketeer<EchoJson, NoopHandler, 2> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
@@ -1051,7 +1052,7 @@ async fn test_backpressure_without_keepalive_preserves_frames() {
     // order with zero loss. (No keepalive => no ping => the server never emits
     // the "alive" marker, so we only assert the burst.)
     let server_address = get_mock_address(support::backpressure_probe_server).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let mut socketeer: Socketeer<EchoJson, NoopHandler, 2> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
             .await
@@ -1088,7 +1089,7 @@ async fn test_backpressure_allows_outgoing_sends() {
     // held burst still drains in full and in order.
     let server_address = get_mock_address(support::backpressure_probe_server).await;
     let options = ConnectOptions::builder()
-        .keepalive_interval(Some(Duration::from_millis(100)))
+        .keepalive(Keepalive::every(Duration::from_millis(100)))
         .build();
     let mut socketeer: Socketeer<EchoJson, NoopHandler, 2> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
@@ -1136,7 +1137,7 @@ const DETECTION_BUDGET: Duration = KEEPALIVE
 
 fn interval_options() -> ConnectOptions {
     ConnectOptions::builder()
-        .keepalive_interval(Some(KEEPALIVE))
+        .keepalive(Keepalive::every(KEEPALIVE))
         .build()
 }
 
@@ -1173,7 +1174,7 @@ async fn test_answered_close_is_local() {
 #[tokio::test]
 async fn test_send_while_close_waits_reports_the_recorded_reason() {
     let server_address = get_mock_address(support::never_reads).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<EchoJson> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
             .await
@@ -1197,7 +1198,7 @@ async fn test_send_while_close_waits_reports_the_recorded_reason() {
 async fn test_failed_send_returns_after_the_reason_is_recorded() {
     for _ in 0..2000 {
         let server_address = get_mock_address(support::never_reads).await;
-        let options = ConnectOptions::builder().keepalive_interval(None).build();
+        let options = ConnectOptions::builder().no_keepalive().build();
         let socketeer: Socketeer<RawCodec> = Socketeer::connect_with_codec(
             &format!("ws://{server_address}"),
             options,
@@ -1386,7 +1387,7 @@ fn test_close_after_the_loops_runtime_shut_down_returns_dropped() {
 #[tokio::test]
 async fn test_second_tx_close_while_the_first_waits_succeeds() {
     let server_address = get_mock_address(support::never_reads).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<EchoJson> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
             .await
@@ -1481,26 +1482,6 @@ async fn test_peer_close_with_a_reserved_code_reports_protocol() {
             if frame.code == CloseCode::Protocol),
         "got {reason:?}"
     );
-}
-
-/// A Close sent as the custom keepalive message is this side's close.
-#[tokio::test]
-async fn test_close_sent_as_the_keepalive_ends_local() {
-    let server_address = get_mock_address(echo_server).await;
-    let options = ConnectOptions::builder()
-        .keepalive_interval(Some(Duration::from_millis(50)))
-        .custom_keepalive_message(Some(Message::Close(None)))
-        .build();
-    let mut socketeer: Socketeer<RawCodec> =
-        Socketeer::connect_with(&format!("ws://{server_address}"), options)
-            .await
-            .unwrap();
-    let end = timeout(Duration::from_secs(2), socketeer.next_message())
-        .await
-        .expect("the connection did not end");
-    assert!(end.is_err());
-    let reason = socketeer.close_reason();
-    assert!(matches!(reason, Some(CloseReason::Local)), "got {reason:?}");
 }
 
 /// A Close sent as a raw close frame is this side's close, like any other.
@@ -1733,7 +1714,7 @@ async fn test_close_after_the_peer_closed_succeeds() {
 #[tokio::test]
 async fn test_socket_failure_ahead_of_a_queued_close_is_reported() {
     let server_address = get_mock_address(support::reset_after_first_frame).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<EchoJson> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
             .await
@@ -1895,7 +1876,7 @@ async fn test_a_cancelled_handshake_read_keeps_the_peers_close() {
 /// A connection that ended with a socket failure while a frame was held.
 async fn ended_with_held_frame() -> Socketeer<RawCodec, NoopHandler, 1> {
     let server_address = get_mock_address(support::three_frames_then_reset).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<RawCodec, NoopHandler, 1> = Socketeer::connect_with_codec(
         &format!("ws://{server_address}"),
         options,
@@ -1984,7 +1965,7 @@ fn close_out_then_runtime_shutdown_is_local() {
         .build()
         .unwrap();
     let (tx, rx, closed) = loop_runtime.block_on(async {
-        let options = ConnectOptions::builder().keepalive_interval(None).build();
+        let options = ConnectOptions::builder().no_keepalive().build();
         let socketeer: Socketeer<RawCodec> =
             Socketeer::connect_with(&format!("ws://{server_address}"), options)
                 .await
@@ -2014,7 +1995,7 @@ fn test_a_held_frame_survives_a_runtime_shutdown() {
         .build()
         .unwrap();
     let (tx, mut rx) = loop_runtime.block_on(async {
-        let options = ConnectOptions::builder().keepalive_interval(None).build();
+        let options = ConnectOptions::builder().no_keepalive().build();
         let socketeer: Socketeer<RawCodec, NoopHandler, 1> =
             Socketeer::connect_with(&format!("ws://{server_address}"), options)
                 .await
@@ -2065,7 +2046,7 @@ fn test_a_send_in_flight_at_runtime_shutdown_reports_the_recorded_reason() {
             .build()
             .unwrap();
         let (tx, rx) = loop_runtime.block_on(async {
-            let options = ConnectOptions::builder().keepalive_interval(None).build();
+            let options = ConnectOptions::builder().no_keepalive().build();
             let socketeer: Socketeer<RawCodec> =
                 Socketeer::connect_with(&format!("ws://{server_address}"), options)
                     .await

@@ -67,7 +67,7 @@ let mut socketeer: Socketeer<MsgPackCodec<SocketMessage, SocketMessage>> =
 ### Custom headers and connection options
 
 ```rust no_run
-use socketeer::{ConnectOptions, JsonCodec, Socketeer};
+use socketeer::{ConnectOptions, JsonCodec, Keepalive, Socketeer};
 use std::time::Duration;
 
 # #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -76,7 +76,8 @@ use std::time::Duration;
 # async fn main() {
 let options = ConnectOptions::builder()
     .header("Authorization", "Bearer my-token".parse().unwrap())
-    .keepalive_interval(Some(Duration::from_secs(10)))
+    // A Ping after 10 s without traffic.
+    .keepalive(Keepalive::every(Duration::from_secs(10)))
     .build();
 
 let socketeer: Socketeer<JsonCodec<Msg, Msg>> =

@@ -1,5 +1,6 @@
+use bytes::Bytes;
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http};
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes, client::IntoClientRequest, http};
 use url::Url;
 
 use crate::Error;
@@ -14,28 +15,118 @@ use crate::Error;
 pub struct ConnectOptions {
     /// Extra HTTP headers for the WebSocket upgrade request (e.g., cookies, auth tokens).
     pub(crate) extra_headers: http::HeaderMap,
-    /// Idle timeout before sending a keepalive. `None` disables keepalives entirely.
-    /// Defaults to 2 seconds.
+    /// Keepalive settings; `None` disables keepalives.
+    pub(crate) keepalive: Option<Keepalive>,
+}
+
+/// When to probe an idle connection, and with what. Set with
+/// [`ConnectOptionsBuilder::keepalive`].
+///
+/// Nothing is read from the peer while the receive buffer is full, with or
+/// without keepalives, so a peer's Close is seen only once the consumer reads
+/// again. Keepalives still go out meanwhile, so a peer that drops idle
+/// connections keeps this one.
+///
+/// # Examples
+///
+/// ```
+/// use socketeer::{ConnectOptions, Keepalive, KeepaliveMessage};
+/// use std::time::Duration;
+///
+/// let options = ConnectOptions::builder()
+///     .keepalive(
+///         Keepalive::every(Duration::from_secs(10))
+///             .message(KeepaliveMessage::Text("tic".into())),
+///     )
+///     .build();
+/// # let _ = options;
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keepalive {
+    pub(crate) interval: Duration,
+    pub(crate) message: KeepaliveMessage,
+}
+
+impl Keepalive {
+    /// The interval of [`Keepalive::default`], and so of
+    /// [`ConnectOptions::default`].
+    pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(2);
+
+    /// Send a keepalive, a [`KeepaliveMessage::Ping`] unless [`Self::message`]
+    /// replaces it, after `interval` with no traffic.
     ///
-    /// Keepalives also keep the connection alive while the receive buffer is
-    /// full and the reader is applying backpressure; with keepalives disabled,
-    /// while the receive buffer is full the loop is not reading inbound frames
-    /// (so it will not observe a server close), and a consumer that stops
-    /// reading entirely can leave the connection parked until it resumes — in
-    /// addition to the server potentially dropping the idle connection.
-    pub(crate) keepalive_interval: Option<Duration>,
-    /// If set, send this message as the keepalive instead of a WebSocket Ping frame.
-    /// Useful for APIs that expect a custom keepalive payload — e.g. Interactive
-    /// Brokers' literal text `tic`, or a binary heartbeat in a msgpack protocol.
-    pub(crate) custom_keepalive_message: Option<Message>,
+    /// # Arguments
+    ///
+    /// * `interval` - idle time before a keepalive is sent; not zero. One too
+    ///   large for the clock to reach, such as [`Duration::MAX`], never falls
+    ///   due, so no keepalive is sent.
+    ///
+    /// # Panics
+    ///
+    /// If `interval` is zero, which would send keepalives back to back. To
+    /// send none, use [`ConnectOptionsBuilder::no_keepalive`].
+    #[must_use]
+    pub fn every(interval: Duration) -> Self {
+        assert!(!interval.is_zero(), "keepalive interval must be non-zero");
+        Self {
+            interval,
+            message: KeepaliveMessage::Ping,
+        }
+    }
+
+    /// Send `message` as the keepalive instead of a [`KeepaliveMessage::Ping`],
+    /// for APIs that expect their own heartbeat, such as Interactive Brokers'
+    /// literal text `tic` or a binary heartbeat in a msgpack protocol.
+    ///
+    /// # Arguments
+    ///
+    /// * `message` - the frame sent as each keepalive.
+    #[must_use]
+    pub fn message(mut self, message: KeepaliveMessage) -> Self {
+        self.message = message;
+        self
+    }
+}
+
+/// The frame a [`Keepalive`] sends, set with [`Keepalive::message`]. None of
+/// them closes the connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeepaliveMessage {
+    /// An empty WebSocket Ping, which the peer answers with a Pong; what
+    /// [`Keepalive::every`] sends unless [`Keepalive::message`] replaces it.
+    Ping,
+    /// A text frame.
+    Text(Utf8Bytes),
+    /// A binary frame.
+    Binary(Bytes),
+}
+
+impl KeepaliveMessage {
+    /// The frame to send.
+    pub(crate) fn to_message(&self) -> Message {
+        match self {
+            Self::Ping => Message::Ping(Bytes::new()),
+            Self::Text(text) => Message::Text(text.clone()),
+            Self::Binary(payload) => Message::Binary(payload.clone()),
+        }
+    }
+}
+
+impl Default for Keepalive {
+    /// A [`KeepaliveMessage::Ping`] after [`Keepalive::DEFAULT_INTERVAL`]
+    /// without traffic.
+    fn default() -> Self {
+        Self::every(Self::DEFAULT_INTERVAL)
+    }
 }
 
 impl Default for ConnectOptions {
+    /// No extra headers, and the [`Keepalive::default`] keepalive.
     fn default() -> Self {
         Self {
             extra_headers: http::HeaderMap::new(),
-            keepalive_interval: Some(Duration::from_secs(2)),
-            custom_keepalive_message: None,
+            keepalive: Some(Keepalive::default()),
         }
     }
 }
@@ -70,10 +161,23 @@ pub struct ConnectOptionsBuilder {
 }
 
 impl ConnectOptionsBuilder {
-    /// Set the idle timeout before a keepalive is sent. `None` disables keepalives.
+    /// Set the keepalive, replacing the one set before (by default,
+    /// [`Keepalive::default`]) or an earlier [`Self::no_keepalive`].
+    ///
+    /// # Arguments
+    ///
+    /// * `keepalive` - the [`Keepalive`] to use.
     #[must_use]
-    pub fn keepalive_interval(mut self, interval: Option<Duration>) -> Self {
-        self.options.keepalive_interval = interval;
+    pub fn keepalive(mut self, keepalive: Keepalive) -> Self {
+        self.options.keepalive = Some(keepalive);
+        self
+    }
+
+    /// Send no keepalives. While the receive buffer is full nothing then
+    /// keeps the connection alive.
+    #[must_use]
+    pub fn no_keepalive(mut self) -> Self {
+        self.options.keepalive = None;
         self
     }
 
@@ -96,13 +200,6 @@ impl ConnectOptionsBuilder {
         self
     }
 
-    /// Send this message as the keepalive instead of a WebSocket Ping frame.
-    #[must_use]
-    pub fn custom_keepalive_message(mut self, message: Option<Message>) -> Self {
-        self.options.custom_keepalive_message = message;
-        self
-    }
-
     /// Finish building, producing the configured [`ConnectOptions`].
     #[must_use]
     pub fn build(self) -> ConnectOptions {
@@ -118,24 +215,34 @@ mod tests {
     fn builder_default_matches_default() {
         let built = ConnectOptions::builder().build();
         let default = ConnectOptions::default();
-        assert_eq!(built.keepalive_interval, default.keepalive_interval);
-        assert_eq!(
-            built.custom_keepalive_message,
-            default.custom_keepalive_message
-        );
+        assert_eq!(built.keepalive, default.keepalive);
         assert_eq!(built.extra_headers, default.extra_headers);
+        assert_eq!(
+            built.keepalive,
+            Some(Keepalive::every(Duration::from_secs(2)))
+        );
     }
 
     #[test]
     fn builder_sets_each_field() {
+        let keepalive =
+            Keepalive::every(Duration::from_secs(1)).message(KeepaliveMessage::Text("ping".into()));
         let opts = ConnectOptions::builder()
-            .keepalive_interval(None)
-            .custom_keepalive_message(Some(Message::text("ping")))
+            .keepalive(keepalive)
             .header("x-test", "v".parse().unwrap())
             .build();
-        assert_eq!(opts.keepalive_interval, None);
-        assert_eq!(opts.custom_keepalive_message, Some(Message::text("ping")));
         assert_eq!(opts.extra_headers.get("x-test").unwrap(), "v");
+        let keepalive = opts.keepalive.unwrap();
+        assert_eq!(keepalive.interval, Duration::from_secs(1));
+        assert_eq!(keepalive.message, KeepaliveMessage::Text("ping".into()));
+        let opts = ConnectOptions::builder().no_keepalive().build();
+        assert_eq!(opts.keepalive, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "keepalive interval must be non-zero")]
+    fn zero_interval_is_rejected() {
+        let _ = Keepalive::every(Duration::ZERO);
     }
 
     #[test]

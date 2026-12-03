@@ -13,7 +13,7 @@ pub use bytes::Bytes;
 #[cfg(feature = "msgpack")]
 pub use codec::MsgPackCodec;
 pub use codec::{Codec, JsonCodec, RawCodec};
-pub use config::{ConnectOptions, ConnectOptionsBuilder};
+pub use config::{ConnectOptions, ConnectOptionsBuilder, Keepalive, KeepaliveMessage};
 pub use error::{CloseReason, Error};
 pub use handler::{ConnectionHandler, HandshakeContext, NoopHandler};
 #[cfg(all(feature = "mocking", feature = "msgpack"))]
@@ -178,20 +178,12 @@ where
         let (tx_tx, tx_rx) = mpsc::channel::<TxChannelPayload>(CHANNEL_SIZE);
         let (rx_tx, rx_rx) = mpsc::channel::<Message>(CHANNEL_SIZE);
         let end_slot = Arc::<EndSlot>::default();
-        let keepalive_interval = options.keepalive_interval;
-        let keepalive_message = options.custom_keepalive_message.clone();
+        let keepalive = options.keepalive.clone();
         // Built before the task, so a task its runtime drops before it first
         // runs still records why its connection ended.
         let channels = LoopChannels::new(Arc::clone(&end_slot), tx_rx, rx_tx);
         let socket_handle = tokio::spawn(async move {
-            socket_loop_split(
-                channels,
-                sink,
-                stream,
-                keepalive_interval,
-                keepalive_message,
-            )
-            .await;
+            socket_loop_split(channels, sink, stream, keepalive).await;
         });
         Ok(Socketeer {
             url,

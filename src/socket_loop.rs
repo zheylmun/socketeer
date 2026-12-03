@@ -13,7 +13,6 @@ use futures::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
 use std::future::pending;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
 use tokio::{
     net::TcpStream,
     select,
@@ -34,7 +33,7 @@ use tokio_tungstenite::{
 #[cfg(feature = "tracing")]
 use tracing::{error, info, instrument, trace};
 
-use crate::{CloseReason, Error};
+use crate::{CloseReason, Error, Keepalive};
 
 /// A frame to send, paired with a one-shot the loop uses to report the result
 /// of the underlying `sink.send`. `None` for fire-and-forget sends.
@@ -309,10 +308,14 @@ pub(crate) fn poll_recv_raw(
     }
 }
 
-/// Resolves after `interval`, or never when keepalives are disabled.
-async fn keepalive_due(interval: Option<Duration>) {
-    match interval {
-        Some(interval) => sleep(interval).await,
+/// Resolves with the keepalive once its interval passes, or never when
+/// keepalives are disabled.
+async fn keepalive_due(keepalive: Option<&Keepalive>) -> &Keepalive {
+    match keepalive {
+        Some(keepalive) => {
+            sleep(keepalive.interval).await;
+            keepalive
+        }
         None => pending().await,
     }
 }
@@ -327,17 +330,14 @@ async fn keepalive_due(interval: Option<Duration>) {
 /// it is delivered before the next is read. Held in the [`EndSlot`], the frame
 /// survives the loop being dropped; if the connection ends meanwhile, it
 /// stays there for the receiver to take once the channel has drained.
-#[cfg_attr(
-    feature = "tracing",
-    instrument(skip(channels, keepalive_interval, keepalive_message))
-)]
+#[cfg_attr(feature = "tracing", instrument(skip(channels, keepalive)))]
 pub(crate) async fn socket_loop_split(
     mut channels: LoopChannels,
     mut sink: SocketSink,
     mut stream: SocketStream,
-    keepalive_interval: Option<Duration>,
-    keepalive_message: Option<Message>,
+    keepalive: Option<Keepalive>,
 ) {
+    let keepalive = keepalive.as_ref();
     let (Some(receiver), Some(sender)) = (channels.outgoing.as_mut(), channels.inbound.as_ref())
     else {
         unreachable!("the loop's channels are released only by End::finish");
@@ -379,7 +379,7 @@ pub(crate) async fn socket_loop_split(
                     Err(_) => LoopState::ended(CloseReason::Dropped),
                 }
             },
-            () = keepalive_due(keepalive_interval) => send_keepalive(&mut sink, keepalive_message.as_ref(), closed_here).await,
+            due = keepalive_due(keepalive) => send_keepalive(&mut sink, due).await,
         };
         if let LoopState::Ended(end) = state {
             break end;
@@ -501,28 +501,12 @@ async fn handle_incoming(
     }
 }
 
-#[cfg_attr(feature = "tracing", instrument)]
-async fn send_keepalive(
-    sink: &mut SocketSink,
-    custom_message: Option<&Message>,
-    closed_here: &mut bool,
-) -> LoopState {
-    let message = if let Some(custom) = custom_message {
-        #[cfg(feature = "tracing")]
-        trace!("Timeout waiting for message, sending custom keepalive");
-        custom.clone()
-    } else {
-        #[cfg(feature = "tracing")]
-        trace!("Timeout waiting for message, sending Ping");
-        Message::Ping(Bytes::new())
-    };
-    let close = is_close(&message);
-    match sink.send(message).await {
-        Ok(()) => {
-            // A Close sent as the keepalive begins this side's close.
-            *closed_here |= close;
-            LoopState::Running
-        }
+#[cfg_attr(feature = "tracing", instrument(skip(sink)))]
+async fn send_keepalive(sink: &mut SocketSink, keepalive: &Keepalive) -> LoopState {
+    #[cfg(feature = "tracing")]
+    trace!("No traffic for an interval; sending a keepalive");
+    match sink.send(keepalive.message.to_message()).await {
+        Ok(()) => LoopState::Running,
         Err(e) => {
             #[cfg(feature = "tracing")]
             error!("Error sending keepalive: {:?}", e);
