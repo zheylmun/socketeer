@@ -33,5 +33,5 @@ async fn main() {
         EchoControlMessage::Message("Hello, world!".to_string())
     );
     // Shut everything down and close the connection
-    socketeer.close_connection().await.unwrap();
+    socketeer.close().await.unwrap();
 }

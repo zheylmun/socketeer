@@ -14,7 +14,7 @@ pub use bytes::Bytes;
 pub use codec::MsgPackCodec;
 pub use codec::{Codec, JsonCodec, RawCodec};
 pub use config::{ConnectOptions, ConnectOptionsBuilder};
-pub use error::Error;
+pub use error::{CloseReason, Error};
 pub use handler::{ConnectionHandler, HandshakeContext, NoopHandler};
 #[cfg(all(feature = "mocking", feature = "msgpack"))]
 pub use mock_server::msgpack_echo_server;
@@ -29,12 +29,12 @@ pub use tokio_tungstenite::tungstenite::{self, Message, http};
 /// gates `get_mock_address` and the built-in test servers.
 pub use socket_loop::WebSocketStreamType;
 use socket_loop::{
-    TerminalError, TxChannelPayload, poll_recv_raw, recv_raw, send_close, send_confirmed,
-    socket_loop_split,
+    EndSlot, Inbound, LoopChannels, TxChannelPayload, poll_recv_raw, recv_raw, send_close,
+    send_confirmed, socket_loop_split,
 };
 
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures::{Stream, StreamExt};
@@ -69,10 +69,10 @@ where
     options: ConnectOptions,
     codec: C,
     handler: Handler,
-    receiver: mpsc::Receiver<Message>,
+    receiver: Inbound,
     sender: mpsc::Sender<TxChannelPayload>,
     socket_handle: tokio::task::JoinHandle<()>,
-    terminal_error: TerminalError,
+    end_slot: Arc<EndSlot>,
 }
 
 impl<C: Codec, Handler, const CHANNEL_SIZE: usize> std::fmt::Debug
@@ -87,6 +87,9 @@ where
     }
 }
 
+/// Yields each inbound message, decoded, and ends when the connection does,
+/// as [`CloseReason`] sets out. The reason is then available from
+/// [`Socketeer::close_reason`].
 impl<C: Codec + Unpin, Handler, const CHANNEL_SIZE: usize> Stream
     for Socketeer<C, Handler, CHANNEL_SIZE>
 where
@@ -96,7 +99,7 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        poll_recv_raw(&mut this.receiver, &this.terminal_error, cx)
+        poll_recv_raw(&mut this.receiver, &this.end_slot, cx)
             .map(|frame| frame.map(|result| result.and_then(|message| this.codec.decode(&message))))
     }
 }
@@ -108,8 +111,9 @@ where
     /// Create a `Socketeer` connected to the provided URL with default options.
     /// Once connected, Socketeer manages the underlying WebSocket connection, transparently handling protocol messages.
     /// # Errors
-    /// - If the URL cannot be parsed
-    /// - If the WebSocket connection to the requested URL fails
+    /// - [`Error::UrlParse`] if `url` cannot be parsed
+    /// - [`Error::Connect`] if the request cannot be built or sent, or the
+    ///   WebSocket upgrade is refused
     #[cfg_attr(feature = "tracing", instrument)]
     pub async fn connect(url: &str) -> Result<Self, Error> {
         Self::connect_with(url, ConnectOptions::default()).await
@@ -117,8 +121,9 @@ where
 
     /// Create a `Socketeer` connected to the provided URL with custom connection options.
     /// # Errors
-    /// - If the URL cannot be parsed
-    /// - If the WebSocket connection to the requested URL fails
+    /// - [`Error::UrlParse`] if `url` cannot be parsed
+    /// - [`Error::Connect`] if the request cannot be built or sent, or the
+    ///   WebSocket upgrade is refused
     #[cfg_attr(feature = "tracing", instrument(skip(options)))]
     pub async fn connect_with(url: &str, options: ConnectOptions) -> Result<Self, Error> {
         Socketeer::connect_with_codec(url, options, C::default(), NoopHandler).await
@@ -136,9 +141,13 @@ where
     /// WebSocket upgrade completes, before the socket loop starts. This is where
     /// you should perform authentication handshakes and initial subscriptions.
     /// # Errors
-    /// - If the URL cannot be parsed
-    /// - If the WebSocket connection to the requested URL fails
-    /// - If the handler's `on_connected` returns an error
+    /// - [`Error::UrlParse`] if `url` cannot be parsed
+    /// - [`Error::Connect`] if the request cannot be built or sent, or the
+    ///   WebSocket upgrade is refused
+    /// - The error the handler's [`ConnectionHandler::on_connected`] returns
+    /// - [`Error::Closed`] with the [`CloseReason`] if the connection
+    ///   ended during `on_connected` (a Close from either side, or a failed
+    ///   read or send), even when the handler returned `Ok`
     #[cfg_attr(feature = "tracing", instrument(skip(options, codec, handler)))]
     pub async fn connect_with_codec(
         url: &str,
@@ -153,7 +162,7 @@ where
 
         let request = options.build_request(&url)?;
         #[allow(unused_variables)]
-        let (socket, response) = connect_async(request).await?;
+        let (socket, response) = connect_async(request).await.map_err(Error::Connect)?;
         #[cfg(feature = "tracing")]
         debug!("Connection Successful, connection info: \n{:#?}", response);
 
@@ -161,25 +170,26 @@ where
         {
             let mut ctx = HandshakeContext::new(&mut sink, &mut stream, &codec);
             handler.on_connected(&mut ctx).await?;
+            // The connection ended during the handshake and the handler
+            // carried on: there is no connection to hand over.
+            ctx.check_ended()?;
         }
-
-        let keepalive_interval = options.keepalive_interval;
-        let keepalive_message = options.custom_keepalive_message.clone();
 
         let (tx_tx, tx_rx) = mpsc::channel::<TxChannelPayload>(CHANNEL_SIZE);
         let (rx_tx, rx_rx) = mpsc::channel::<Message>(CHANNEL_SIZE);
-
-        let terminal_error: TerminalError = Arc::new(Mutex::new(None));
-        let loop_terminal_error = Arc::clone(&terminal_error);
+        let end_slot = Arc::<EndSlot>::default();
+        let keepalive_interval = options.keepalive_interval;
+        let keepalive_message = options.custom_keepalive_message.clone();
+        // Built before the task, so a task its runtime drops before it first
+        // runs still records why its connection ended.
+        let channels = LoopChannels::new(Arc::clone(&end_slot), tx_rx, rx_tx);
         let socket_handle = tokio::spawn(async move {
             socket_loop_split(
-                tx_rx,
-                rx_tx,
+                channels,
                 sink,
                 stream,
                 keepalive_interval,
                 keepalive_message,
-                loop_terminal_error,
             )
             .await;
         });
@@ -188,10 +198,10 @@ where
             options,
             codec,
             handler,
-            receiver: rx_rx,
+            receiver: Inbound::new(rx_rx),
             sender: tx_tx,
             socket_handle,
-            terminal_error,
+            end_slot,
         })
     }
 
@@ -203,10 +213,10 @@ where
         options: ConnectOptions,
         codec: C,
         handler: Handler,
-        receiver: mpsc::Receiver<Message>,
+        receiver: Inbound,
         sender: mpsc::Sender<TxChannelPayload>,
         socket_handle: tokio::task::JoinHandle<()>,
-        terminal_error: TerminalError,
+        end_slot: Arc<EndSlot>,
     ) -> Self {
         Self {
             url,
@@ -216,8 +226,47 @@ where
             receiver,
             sender,
             socket_handle,
-            terminal_error,
+            end_slot,
         }
+    }
+
+    /// Why the connection ended, or [`None`] while it is still open.
+    ///
+    /// A [`Stream`] consumer can call this after the stream
+    /// ends to learn the [`CloseReason`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use futures::StreamExt;
+    /// use socketeer::{RawCodec, Socketeer};
+    ///
+    /// # async fn run() -> Result<(), socketeer::Error> {
+    /// let mut socketeer: Socketeer<RawCodec> = Socketeer::connect("ws://localhost:8080").await?;
+    /// while let Some(message) = socketeer.next().await {
+    ///     match message {
+    ///         Ok(message) => println!("{message:?}"),
+    ///         // An end that was not graceful arrives as one last error.
+    ///         Err(error) => eprintln!("{error}"),
+    ///     }
+    /// }
+    /// // The stream has ended, so the connection has, and the reason is set.
+    /// if let Some(reason) = socketeer.close_reason() {
+    ///     if reason.is_graceful() {
+    ///         println!("closed: {reason}");
+    ///     } else if let Some(cause) = std::error::Error::source(&reason) {
+    ///         // Messages leave the underlying error to the source chain.
+    ///         eprintln!("ended: {reason}: {cause}");
+    ///     } else {
+    ///         eprintln!("ended: {reason}");
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        self.end_slot.reason()
     }
 
     /// Wait for the next message from the WebSocket connection, decoded by the
@@ -225,11 +274,12 @@ where
     ///
     /// # Errors
     ///
-    /// - If the WebSocket connection is closed or otherwise errored
-    /// - If the codec fails to decode the frame
+    /// - [`Error::Closed`] once the connection has ended and the frames received
+    ///   before the end have been delivered, with its [`CloseReason`]
+    /// - The error [`Codec::decode`] returns if the frame does not decode
     #[cfg_attr(feature = "tracing", instrument(skip(self)))]
     pub async fn next_message(&mut self) -> Result<C::Rx, Error> {
-        let message = recv_raw(&mut self.receiver, &self.terminal_error).await?;
+        let message = recv_raw(&mut self.receiver, &self.end_slot).await?;
         self.codec.decode(&message)
     }
 
@@ -238,36 +288,41 @@ where
     ///
     /// # Errors
     ///
-    /// - If the codec fails to encode the value
-    /// - If the WebSocket connection is closed, or otherwise errored
+    /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
+    /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`]
     #[cfg_attr(feature = "tracing", instrument(skip(self, message)))]
     pub async fn send(&self, message: C::Tx) -> Result<(), Error> {
+        self.end_slot.ensure_open()?;
         let encoded = self.codec.encode(&message)?;
-        self.send_raw(encoded).await
+        Ok(self.send_raw(encoded).await?)
     }
 
     /// Receive the next raw [`Message`] from the WebSocket connection without
-    /// running the codec.
+    /// running the codec: a [`Message::Text`] or [`Message::Binary`] frame,
+    /// since the connection handles the control frames itself.
     ///
-    /// Useful when you need to inspect the underlying frame type or handle a
-    /// message that the codec would reject.
+    /// Useful to handle a message that the codec would reject.
     ///
     /// # Errors
     ///
-    /// - If the WebSocket connection is closed or otherwise errored
-    pub async fn next_raw_message(&mut self) -> Result<Message, Error> {
-        recv_raw(&mut self.receiver, &self.terminal_error).await
+    /// - The connection's [`CloseReason`] once it has ended and the frames received
+    ///   before the end have been delivered
+    pub async fn next_raw_message(&mut self) -> Result<Message, CloseReason> {
+        recv_raw(&mut self.receiver, &self.end_slot).await
     }
 
     /// Send a raw [`Message`] to the WebSocket connection without running the codec.
     ///
-    /// Useful for sending control frames or pre-encoded payloads.
+    /// Useful for sending control frames or pre-encoded payloads. A
+    /// [`Message::Close`] sent this way is an ordinary send, so a connection
+    /// that has already ended, gracefully or not, is an error; [`Self::close`]
+    /// is the close that succeeds on a graceful end.
     ///
     /// # Errors
     ///
-    /// - If the WebSocket connection is closed, or otherwise errored
-    pub async fn send_raw(&self, message: Message) -> Result<(), Error> {
-        send_confirmed(&self.sender, &self.terminal_error, message).await
+    /// - The connection's [`CloseReason`] once it has ended
+    pub async fn send_raw(&self, message: Message) -> Result<(), CloseReason> {
+        send_confirmed(&self.sender, &self.end_slot, message).await
     }
 
     /// Consume self, closing down any remaining send/receive, and return a new Socketeer instance if successful.
@@ -278,8 +333,8 @@ where
     /// The handler's [`ConnectionHandler::on_disconnected`] is called before closing,
     /// and [`ConnectionHandler::on_connected`] is called after reconnecting.
     /// # Errors
-    /// - If a new connection cannot be established
-    /// - If the handler's `on_connected` returns an error
+    /// - Any error [`Socketeer::connect_with_codec`] returns, for the new
+    ///   connection
     pub async fn reconnect(self) -> Result<Self, Error> {
         let url = self.url.as_str().to_owned();
         let options = self.options.clone();
@@ -289,7 +344,7 @@ where
         info!("Reconnecting");
         handler.on_disconnected().await;
         // Attempt graceful close, but don't fail if already closed
-        match send_close(&self.sender).await {
+        match send_close(&self.sender, &self.end_slot).await {
             Ok(()) => (),
             #[allow(unused_variables)]
             Err(e) => {
@@ -300,33 +355,29 @@ where
         Self::connect_with_codec(&url, options, codec, handler).await
     }
 
-    /// Close the WebSocket connection gracefully.
-    /// This function will wait for the connection to close before returning.
+    /// Close the WebSocket connection gracefully, and wait for it to end: for
+    /// the peer's reply to the Close, or for the socket to end, without a
+    /// bound. A due keepalive, or an inbound data frame, can end the wait
+    /// sooner. Inbound frames not yet read are discarded, since this consumes
+    /// the handle that would read them.
     /// # Errors
-    /// - If the WebSocket connection is already closed
-    /// - If the WebSocket connection cannot be closed
+    /// - The connection's [`CloseReason`] if it did not end gracefully (the
+    ///   reason is not [`is_graceful`](CloseReason::is_graceful)). A close
+    ///   the peer made first succeeds.
     #[cfg_attr(feature = "tracing", instrument(skip(self)))]
-    pub async fn close_connection(self) -> Result<(), Error> {
+    pub async fn close(self) -> Result<(), CloseReason> {
         #[cfg(feature = "tracing")]
         debug!("Closing Connection");
-        let close_sent = send_close(&self.sender).await;
-        // Wait for the loop to finish so any terminal error has been recorded.
-        if self.socket_handle.await.is_err() {
-            unreachable!("Socket loop does not panic, and is not cancelled");
-        }
-        // Prefer the loop's recorded cause (it errored during or before the
-        // close); otherwise propagate whether the close frame was sent.
-        // Access the field directly: `self` is partially moved by the await
-        // above, so a `&self` helper can't be called here.
-        let terminal = self
-            .terminal_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        match terminal {
-            Some(error) => Err(error),
-            None => close_sent,
-        }
+        let closed = send_close(&self.sender, &self.end_slot).await;
+        // Nothing will read the inbound frames now, so the loop must not wait
+        // on them.
+        drop(self.receiver);
+        // Once this side's Close is out the connection ends Local, so the
+        // send's result is the close's; wait for the loop to let go first. A
+        // loop its runtime cancelled has already made the send fail with
+        // Dropped, so its join error adds nothing.
+        let _ = self.socket_handle.await;
+        closed
     }
 }
 
@@ -346,12 +397,12 @@ where
         let tx = SocketeerTx {
             sender: self.sender,
             codec: self.codec.clone(),
-            terminal_error: Arc::clone(&self.terminal_error),
+            end_slot: Arc::clone(&self.end_slot),
         };
         let rx = SocketeerRx {
             receiver: self.receiver,
             codec: self.codec,
-            terminal_error: self.terminal_error,
+            end_slot: self.end_slot,
             socket_handle: self.socket_handle,
             url: self.url,
             options: self.options,

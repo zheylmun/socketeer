@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::{Codec, Error, WebSocketStreamType};
+use crate::{CloseReason, Codec, Error, WebSocketStreamType};
 
 /// Context available during the WebSocket handshake phase.
 ///
@@ -14,10 +16,18 @@ use crate::{Codec, Error, WebSocketStreamType};
 /// [`Self::send`] and [`Self::recv`] methods speak the same encoding the rest of
 /// the connection will use. Raw text/binary helpers are provided for protocols
 /// (e.g. IBKR's `api={session}` step) that don't fit the codec's `Tx` shape.
+///
+/// The connection can end during the handshake: the peer's Close
+/// ([`CloseReason::Peer`]), a Close sent from here ([`CloseReason::Local`]),
+/// or a failed read or send ([`CloseReason::Socket`]). The context records the
+/// first of these, every later call returns it, and connecting fails with it
+/// even when [`ConnectionHandler::on_connected`] returns `Ok`.
 pub struct HandshakeContext<'a, C: Codec> {
     sink: &'a mut SplitSink<WebSocketStreamType, Message>,
     stream: &'a mut SplitStream<WebSocketStreamType>,
     codec: &'a C,
+    /// Why the connection ended during the handshake, once it has.
+    ended: Option<CloseReason>,
 }
 
 impl<'a, C: Codec> HandshakeContext<'a, C> {
@@ -30,31 +40,58 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
             sink,
             stream,
             codec,
+            ended: None,
         }
+    }
+
+    /// The recorded end, once the connection has ended.
+    pub(crate) fn check_ended(&self) -> Result<(), CloseReason> {
+        self.ended.clone().map_or(Ok(()), Err)
+    }
+
+    /// Record why the connection ended, and return it.
+    fn end(&mut self, reason: CloseReason) -> CloseReason {
+        self.ended = Some(reason.clone());
+        reason
     }
 
     /// Encode and send a value using the connection's [`Codec`].
     /// # Errors
-    /// - If the codec fails to encode the value
-    /// - If the WebSocket connection fails
+    /// - [`Error::Closed`] with the recorded [`CloseReason`] once the connection has
+    ///   ended (see [`HandshakeContext`]), and on every call after that
+    /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
     pub async fn send(&mut self, value: &C::Tx) -> Result<(), Error> {
+        self.check_ended()?;
         let message = self.codec.encode(value)?;
-        self.sink.send(message).await.map_err(Error::from)
+        Ok(self.send_frame(message).await?)
+    }
+
+    /// Send one frame, or return the recorded end once there is one. A Close
+    /// that goes out ends the connection as this side's.
+    async fn send_frame(&mut self, message: Message) -> Result<(), CloseReason> {
+        self.check_ended()?;
+        let close = crate::socket_loop::is_close(&message);
+        if let Err(error) = self.sink.send(message).await {
+            return Err(self.end(CloseReason::Socket(Arc::new(error))));
+        }
+        if close {
+            self.ended = Some(CloseReason::Local);
+        }
+        Ok(())
     }
 
     /// Receive and decode the next message using the connection's [`Codec`].
     ///
-    /// Skips ping/pong protocol frames. A peer-initiated close is surfaced as
-    /// [`Error::WebsocketClosed`] regardless of the negotiated codec — use
-    /// [`Self::recv_raw`] if you need to observe the close frame directly.
+    /// Skips ping/pong protocol frames. The peer's Close is returned as
+    /// [`Error::Closed`] with [`CloseReason::Peer`], carrying its frame,
+    /// whatever the codec.
     /// # Errors
-    /// - If the WebSocket connection is closed (including a received close frame)
-    /// - If the codec fails to decode the frame
+    /// - [`Error::Closed`] with the recorded [`CloseReason`] once the connection has
+    ///   ended (see [`HandshakeContext`]), and on every call after that
+    /// - The error [`Codec::decode`] returns if the frame does not decode
     pub async fn recv(&mut self) -> Result<C::Rx, Error> {
-        match self.recv_raw().await? {
-            Message::Close(_) => Err(Error::WebsocketClosed),
-            frame => self.codec.decode(&frame),
-        }
+        let frame = self.recv_raw().await?;
+        self.codec.decode(&frame)
     }
 
     /// Send a raw text frame during the handshake.
@@ -62,31 +99,28 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
     /// Useful for protocols whose handshake messages don't fit the codec's `Tx`
     /// type (e.g. IBKR's literal `api={session_id}` auth string).
     /// # Errors
-    /// - If the WebSocket connection fails
-    pub async fn send_text(&mut self, text: &str) -> Result<(), Error> {
-        self.sink
-            .send(Message::Text(text.into()))
-            .await
-            .map_err(Error::from)
+    /// - The recorded [`CloseReason`] once the connection has ended (see
+    ///   [`HandshakeContext`]), and on every call after that
+    pub async fn send_text(&mut self, text: &str) -> Result<(), CloseReason> {
+        self.send_frame(Message::Text(text.into())).await
     }
 
     /// Send a raw binary frame during the handshake.
     /// # Errors
-    /// - If the WebSocket connection fails
-    pub async fn send_binary(&mut self, bytes: impl Into<Bytes>) -> Result<(), Error> {
-        self.sink
-            .send(Message::Binary(bytes.into()))
-            .await
-            .map_err(Error::from)
+    /// - The recorded [`CloseReason`] once the connection has ended (see
+    ///   [`HandshakeContext`]), and on every call after that
+    pub async fn send_binary(&mut self, bytes: impl Into<Bytes>) -> Result<(), CloseReason> {
+        self.send_frame(Message::Binary(bytes.into())).await
     }
 
     /// Receive the next text message during the handshake.
     ///
-    /// Skips ping/pong protocol messages. Returns an error if a binary or close
-    /// frame is received, or if the connection closes.
+    /// Skips ping/pong protocol messages. Returns an error if a binary frame
+    /// is received, or if the connection closes.
     /// # Errors
-    /// - If the WebSocket connection is closed
-    /// - If a non-text message is received
+    /// - [`Error::Closed`] with the recorded [`CloseReason`] once the connection has
+    ///   ended (see [`HandshakeContext`]), and on every call after that
+    /// - [`Error::UnexpectedMessageType`] if a binary message is received
     pub async fn recv_text(&mut self) -> Result<String, Error> {
         match self.recv_raw().await? {
             Message::Text(text) => Ok(text.to_string()),
@@ -96,17 +130,32 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
 
     /// Receive the next data frame during the handshake without decoding.
     ///
-    /// Skips ping/pong protocol messages, returning the next `Text`, `Binary`,
-    /// or `Close` frame as-is.
+    /// Skips ping/pong protocol messages, returning the next
+    /// [`Message::Text`] or [`Message::Binary`] frame as-is. The peer's
+    /// [`Message::Close`] ends the connection, and is returned as
+    /// [`CloseReason::Peer`] with its frame.
     /// # Errors
-    /// - If the WebSocket connection is closed
-    pub async fn recv_raw(&mut self) -> Result<Message, Error> {
+    /// - The recorded [`CloseReason`] once the connection has ended (see
+    ///   [`HandshakeContext`]), and on every call after that
+    pub async fn recv_raw(&mut self) -> Result<Message, CloseReason> {
         loop {
-            let Some(msg) = self.stream.next().await else {
-                return Err(Error::WebsocketClosed);
+            self.check_ended()?;
+            let message = match self.stream.next().await {
+                Some(Ok(message)) => message,
+                Some(Err(error)) => return Err(self.end(CloseReason::Socket(Arc::new(error)))),
+                None => return Err(self.end(CloseReason::Peer { frame: None })),
             };
-            match msg.map_err(Error::WebsocketError)? {
+            match message {
                 Message::Ping(_) | Message::Pong(_) => {}
+                Message::Close(frame) => {
+                    // Recorded before the reply, so a caller that stops
+                    // waiting on the reply still finds the end.
+                    let reason = self.end(CloseReason::Peer { frame });
+                    // Answer it, as the socket loop does, so the peer sees a
+                    // closing handshake rather than a dropped connection.
+                    let _ = self.sink.close().await;
+                    return Err(reason);
+                }
                 other => return Ok(other),
             }
         }
@@ -154,6 +203,10 @@ pub trait ConnectionHandler<C: Codec>: Send + 'static {
     /// Use this for authentication handshakes, initial subscriptions, or any
     /// setup that must happen before normal message processing begins.
     /// This is also called after a reconnect.
+    ///
+    /// If the connection ends during the handshake (see [`HandshakeContext`]),
+    /// connecting fails with that end as [`Error::Closed`], even when this
+    /// method returns `Ok`. An `Err` returned here is what connecting fails with.
     fn on_connected(
         &mut self,
         ctx: &mut HandshakeContext<'_, C>,

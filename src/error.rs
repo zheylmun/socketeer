@@ -1,5 +1,8 @@
+use std::fmt;
+use std::sync::Arc;
+
 use thiserror::Error;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{self, Message, protocol::CloseFrame};
 
 /// Error type for the Socketeer library.
 /// This type is used to represent all possible external errors that can occur when using the Socketeer library.
@@ -15,22 +18,99 @@ pub enum Error {
         #[source]
         source: url::ParseError,
     },
-    /// Websocket Error
-    /// Error thrown by the Tungstenite library when there is an issue with the websocket connection.
-    #[error("Tungstenite error: {0}")]
-    WebsocketError(#[from] tokio_tungstenite::tungstenite::Error),
-    /// Socketeer error when the websocket connection is closed unexpectedly.
-    #[error("Socket Closed")]
-    WebsocketClosed,
+    /// Connecting failed: the request could not be built or sent, or the
+    /// WebSocket upgrade was refused. Once connected, a failing socket ends
+    /// the connection as [`Error::Closed`] with
+    /// [`CloseReason::Socket`].
+    #[error("WebSocket connect failed")]
+    Connect(#[source] tungstenite::Error),
+    /// The connection has ended, as [`CloseReason`] sets out.
+    #[error("WebSocket closed")]
+    Closed {
+        /// Why the connection ended.
+        #[from]
+        reason: CloseReason,
+    },
     /// Error thrown if a message type not handled by `socketeer` is received.
     #[error("Unexpected Message type: {0}")]
     UnexpectedMessageType(Box<Message>),
     /// Error thrown if a [`crate::Codec`] fails to encode or decode a message.
-    #[error("Codec error: {0}")]
+    #[error("Codec error")]
     Codec(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// Error thrown if socketeer is dropped without closing the connection.
-    /// This error will be removed once async destructors are stabilized.
-    /// See [issue](https://github.com/rust-lang/rust/issues/126482)
-    #[error("Socketeer dropped without closing")]
-    SocketeerDroppedWithoutClosing,
+}
+
+/// Why a connection ended.
+///
+/// Once a connection ends, every handle reports the same reason:
+/// - each method returns it: bare from a method whose only failure is the
+///   end, and as [`Error::Closed`] from one that also runs the codec.
+///   Receiving first delivers the frames that arrived before the end;
+/// - the close methods succeed when it [`is_graceful`](Self::is_graceful);
+/// - a [`Stream`](futures::Stream) of messages yields those earlier frames,
+///   then ends at once on a graceful end, or after one
+///   [`Error::Closed`] otherwise;
+/// - [`Socketeer::close_reason`](crate::Socketeer::close_reason),
+///   [`SocketeerTx::close_reason`](crate::SocketeerTx::close_reason) and
+///   [`SocketeerRx::close_reason`](crate::SocketeerRx::close_reason) give it
+///   either way.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum CloseReason {
+    /// This side closed it: a Close from this side went out, by any path
+    /// (such as [`Socketeer::close`](crate::Socketeer::close) or
+    /// [`SocketeerTx::close`](crate::SocketeerTx::close)), whatever happened
+    /// while it waited for the peer's.
+    Local,
+    /// The peer closed it before this side's Close went out.
+    #[non_exhaustive]
+    Peer {
+        /// The [`CloseFrame`] the peer sent, if any. A code a peer may not
+        /// send (such as
+        /// [`CloseCode::Status`](tungstenite::protocol::frame::coding::CloseCode::Status)
+        /// or
+        /// [`CloseCode::Abnormal`](tungstenite::protocol::frame::coding::CloseCode::Abnormal))
+        /// arrives as
+        /// [`CloseCode::Protocol`](tungstenite::protocol::frame::coding::CloseCode::Protocol)
+        /// instead, with tungstenite's reason text in place of the peer's.
+        frame: Option<CloseFrame>,
+    },
+    /// The socket failed.
+    Socket(Arc<tungstenite::Error>),
+    /// The handles that send, or the one that receives, were dropped without
+    /// closing the connection, or the runtime running it shut down. Dropping a
+    /// handle sends no Close; call [`Socketeer::close`](crate::Socketeer::close)
+    /// or [`SocketeerTx::close`](crate::SocketeerTx::close) first to end it
+    /// [`CloseReason::Local`].
+    Dropped,
+}
+
+impl CloseReason {
+    /// Whether the connection was closed by either side, rather than failing
+    /// or being abandoned: [`CloseReason::Local`] or [`CloseReason::Peer`].
+    #[must_use]
+    pub fn is_graceful(&self) -> bool {
+        matches!(self, Self::Local | Self::Peer { .. })
+    }
+}
+
+impl fmt::Display for CloseReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local => f.write_str("closed by this side"),
+            Self::Peer { frame: Some(frame) } => write!(f, "closed by the peer ({frame})"),
+            Self::Peer { frame: None } => f.write_str("closed by the peer"),
+            Self::Socket(_) => f.write_str("socket failed"),
+            Self::Dropped => f.write_str("abandoned without closing"),
+        }
+    }
+}
+
+/// The socket failure behind [`CloseReason::Socket`] is its source.
+impl std::error::Error for CloseReason {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Socket(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
 }

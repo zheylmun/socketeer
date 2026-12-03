@@ -40,12 +40,16 @@ pub trait Codec: Send + Sync + 'static {
 
     /// Encode a value of [`Self::Tx`] into a WebSocket [`Message`].
     /// # Errors
-    /// - If the value cannot be encoded.
+    /// - If the value cannot be encoded. The stock codecs return
+    ///   [`Error::Codec`]; [`RawCodec`] never fails.
     fn encode(&self, value: &Self::Tx) -> Result<Message, Error>;
 
     /// Decode a WebSocket [`Message`] into a value of [`Self::Rx`].
     /// # Errors
-    /// - If the message cannot be decoded.
+    /// - If the message cannot be decoded. The stock codecs return
+    ///   [`Error::Codec`] for a payload that does not deserialize, and
+    ///   [`Error::UnexpectedMessageType`] for a frame type they do not decode;
+    ///   [`RawCodec`] never fails.
     fn decode(&self, frame: &Message) -> Result<Self::Rx, Error>;
 }
 
