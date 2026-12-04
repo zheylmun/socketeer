@@ -1946,6 +1946,23 @@ async fn test_keepalive_timeout_detects_silent_peer_while_write_blocks() {
     assert!(received.as_ref().is_err_and(timed_out), "got {received:?}");
 }
 
+/// Without keepalives, a data frame the peer sends while the loop's write is
+/// blocked is still delivered: a blocked write never blocks reading.
+#[tokio::test]
+async fn test_data_delivered_while_write_blocks_without_keepalives() {
+    let tick = EchoControlMessage::Message("tick".into());
+    let frame = Message::text(serde_json::to_string(&tick).unwrap());
+    let server_address =
+        get_mock_address(move |ws| support::control_then_silent(ws, frame.clone())).await;
+    let options = ConnectOptions::builder().no_keepalive().build();
+    let socketeer: Socketeer<EchoJson> =
+        Socketeer::connect_with(&format!("ws://{server_address}"), options)
+            .await
+            .unwrap();
+    let received = read_while_flooding(socketeer, support::CONTROL_FRAME_DELAY * 4).await;
+    assert_eq!(received.unwrap(), tick);
+}
+
 /// Floods a peer that sends one control `frame` while the write is blocked
 /// and then goes silent, and returns what the receive half reads.
 async fn read_after_control_frame(frame: Message) -> Result<EchoControlMessage, Error> {

@@ -668,28 +668,21 @@ impl Reader<'_> {
         }
     }
 
-    /// Drive a socket write while watching the peer, when a keepalive timeout
-    /// is set. A blocked write can neither send a keepalive nor read an
-    /// answer, so a dead peer would otherwise hang the loop until the OS fails
-    /// the socket.
+    /// Drive a socket write while watching the peer. A blocked write can
+    /// neither send a keepalive nor read an answer, so with a keepalive
+    /// timeout a dead peer would otherwise hang the loop until the OS fails
+    /// the socket, and without one inbound frames would wait for the write.
     ///
     /// While the write blocks, the loop keeps reading as
     /// [`Reader::heard_while_writing`] says. A data frame the consumer has no
     /// room for is held, as under receive backpressure: reading stops and the
     /// timeout is suspended until the consumer makes room, when both resume
-    /// and the timeout starts over. An ending also stops reading. Unless a
-    /// frame is held, the connection ends once [`Liveness::silent_too_long`]
-    /// fires: for the ending's reason if one was read, since the peer is not
+    /// and the timeout starts over. An ending also stops reading, and is
+    /// handled once the write is done. With a timeout, unless a frame is
+    /// held, the connection ends once [`Liveness::silent_too_long`] fires: for the ending's reason if one was read, since the peer is not
     /// reading to let the write finish, and otherwise with
     /// [`CloseReason::KeepaliveTimeout`].
     async fn write_watching_peer(&mut self, write: impl Future<Output = LoopState>) -> LoopState {
-        if self
-            .liveness
-            .as_ref()
-            .is_none_or(|liveness| liveness.keepalive.timeout.is_none())
-        {
-            return write.await;
-        }
         let mut watching_since = Instant::now();
         let mut write = pin!(write);
         loop {
