@@ -12,8 +12,8 @@ use tokio_tungstenite::tungstenite::Message;
 use futures::StreamExt;
 use socketeer::{
     CloseReason, Codec, ConnectOptions, ConnectionHandler, EchoControlMessage, Error,
-    HandshakeContext, JsonCodec, NoopHandler, RawCodec, Socketeer, auth_echo_server, echo_server,
-    get_mock_address,
+    HandshakeContext, JsonCodec, Keepalive, KeepaliveMessage, NoopHandler, RawCodec, Socketeer,
+    auth_echo_server, echo_server, get_mock_address,
 };
 
 mod support;
@@ -190,7 +190,7 @@ async fn test_raw_codec_message_roundtrip() {
 #[tokio::test]
 async fn test_disabled_keepalive() {
     let server_address = get_mock_address(echo_server).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let mut socketeer: Socketeer<EchoJson> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
             .await
@@ -949,7 +949,7 @@ async fn test_backpressure_probe_server_delivers_burst_and_marker() {
     // prompts the "alive" marker. Passes on the unmodified loop.
     let server_address = get_mock_address(support::backpressure_probe_server).await;
     let options = ConnectOptions::builder()
-        .keepalive_interval(Some(Duration::from_millis(100)))
+        .keepalive(Keepalive::every(Duration::from_millis(100)))
         .build();
     let mut socketeer: Socketeer<EchoJson, NoopHandler, 16> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
@@ -976,14 +976,15 @@ async fn test_backpressure_probe_server_delivers_burst_and_marker() {
 
 #[tokio::test]
 async fn test_binary_custom_keepalive() {
-    // The widening of the custom keepalive message from Option<String> to
-    // Option<Message> is otherwise unexercised. echo_server silently
+    // A binary keepalive is otherwise unexercised. echo_server silently
     // ignores Binary frames, so the receive queue stays clean and we can
     // verify the connection survives a binary keepalive cycle.
     let server_address = get_mock_address(echo_server).await;
     let options = ConnectOptions::builder()
-        .keepalive_interval(Some(Duration::from_millis(100)))
-        .custom_keepalive_message(Some(Message::Binary(Bytes::from_static(b"keepalive"))))
+        .keepalive(
+            Keepalive::every(Duration::from_millis(100))
+                .message(KeepaliveMessage::Binary(Bytes::from_static(b"keepalive"))),
+        )
         .build();
     let mut socketeer: Socketeer<EchoJson> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
@@ -1009,7 +1010,7 @@ async fn test_backpressure_keeps_protocol_alive() {
     // 800ms — past the server's window — so the marker never comes.
     let server_address = get_mock_address(support::backpressure_probe_server).await;
     let options = ConnectOptions::builder()
-        .keepalive_interval(Some(Duration::from_millis(100)))
+        .keepalive(Keepalive::every(Duration::from_millis(100)))
         .build();
     let mut socketeer: Socketeer<EchoJson, NoopHandler, 2> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
@@ -1051,7 +1052,7 @@ async fn test_backpressure_without_keepalive_preserves_frames() {
     // order with zero loss. (No keepalive => no ping => the server never emits
     // the "alive" marker, so we only assert the burst.)
     let server_address = get_mock_address(support::backpressure_probe_server).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let mut socketeer: Socketeer<EchoJson, NoopHandler, 2> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
             .await
@@ -1088,7 +1089,7 @@ async fn test_backpressure_allows_outgoing_sends() {
     // held burst still drains in full and in order.
     let server_address = get_mock_address(support::backpressure_probe_server).await;
     let options = ConnectOptions::builder()
-        .keepalive_interval(Some(Duration::from_millis(100)))
+        .keepalive(Keepalive::every(Duration::from_millis(100)))
         .build();
     let mut socketeer: Socketeer<EchoJson, NoopHandler, 2> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
@@ -1134,10 +1135,83 @@ const DETECTION_BUDGET: Duration = KEEPALIVE
     .saturating_add(KEEPALIVE_TIMEOUT)
     .saturating_add(Duration::from_millis(200));
 
+/// Whether `error` reports that the keepalive deadline ended the connection.
+fn timed_out(error: &Error) -> bool {
+    matches!(error, Error::Closed { reason } if reason_timed_out(reason))
+}
+
+fn reason_timed_out(reason: &CloseReason) -> bool {
+    matches!(reason, CloseReason::KeepaliveTimeout)
+}
+
+fn deadline_options() -> ConnectOptions {
+    ConnectOptions::builder()
+        .keepalive(Keepalive::every(KEEPALIVE).timeout(KEEPALIVE_TIMEOUT))
+        .build()
+}
+
+/// Connects to the mock server at `server_address` with [`deadline_options`].
+async fn connect_with_deadline<C: Codec + Default, const N: usize>(
+    server_address: std::net::SocketAddr,
+) -> Socketeer<C, NoopHandler, N> {
+    Socketeer::connect_with(&format!("ws://{server_address}"), deadline_options())
+        .await
+        .unwrap()
+}
+
 fn interval_options() -> ConnectOptions {
     ConnectOptions::builder()
-        .keepalive_interval(Some(KEEPALIVE))
+        .keepalive(Keepalive::every(KEEPALIVE))
         .build()
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_ends_silent_connection() {
+    let server_address = get_mock_address(support::never_reads).await;
+    let mut socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    let result = timeout(DETECTION_BUDGET, socketeer.next_message())
+        .await
+        .expect("a silent peer must be detected within interval + timeout");
+    assert!(result.as_ref().is_err_and(timed_out), "got {result:?}");
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_surfaces_on_send() {
+    let server_address = get_mock_address(support::never_reads).await;
+    let socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    let (tx, _rx) = socketeer.split();
+    sleep(KEEPALIVE + KEEPALIVE_TIMEOUT * 2).await;
+    let result = tx.send(EchoControlMessage::Message("late".into())).await;
+    assert!(result.as_ref().is_err_and(timed_out), "got {result:?}");
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_kept_by_pongs() {
+    // echo_server answers Pings and sends no data.
+    let server_address = get_mock_address(echo_server).await;
+    let mut socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    assert!(
+        timeout(KEEPALIVE_TIMEOUT * 4, socketeer.next_message())
+            .await
+            .is_err(),
+        "an idle peer that answers pings must not be ended"
+    );
+    let message = EchoControlMessage::Message("still-here".into());
+    socketeer.send(message.clone()).await.unwrap();
+    assert_eq!(socketeer.next_message().await.unwrap(), message);
+    socketeer.close().await.unwrap();
+}
+
+/// With a timeout, an unanswered Close also ends as this side's close, once
+/// the deadline passes: the timeout bounds the wait, it does not fail it.
+#[tokio::test]
+async fn test_keepalive_timeout_close_returns_when_the_close_goes_unanswered() {
+    let server_address = get_mock_address(support::never_reads).await;
+    let socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    let closed = timeout(DETECTION_BUDGET * 2, socketeer.close())
+        .await
+        .expect("close hung on an unanswered Close");
+    assert!(closed.is_ok(), "got {closed:?}");
 }
 
 /// Closes through a send half and waits for the receive half's stream to end,
@@ -1173,7 +1247,7 @@ async fn test_answered_close_is_local() {
 #[tokio::test]
 async fn test_send_while_close_waits_reports_the_recorded_reason() {
     let server_address = get_mock_address(support::never_reads).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<EchoJson> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
             .await
@@ -1197,7 +1271,7 @@ async fn test_send_while_close_waits_reports_the_recorded_reason() {
 async fn test_failed_send_returns_after_the_reason_is_recorded() {
     for _ in 0..2000 {
         let server_address = get_mock_address(support::never_reads).await;
-        let options = ConnectOptions::builder().keepalive_interval(None).build();
+        let options = ConnectOptions::builder().no_keepalive().build();
         let socketeer: Socketeer<RawCodec> = Socketeer::connect_with_codec(
             &format!("ws://{server_address}"),
             options,
@@ -1386,7 +1460,7 @@ fn test_close_after_the_loops_runtime_shut_down_returns_dropped() {
 #[tokio::test]
 async fn test_second_tx_close_while_the_first_waits_succeeds() {
     let server_address = get_mock_address(support::never_reads).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<EchoJson> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
             .await
@@ -1483,26 +1557,6 @@ async fn test_peer_close_with_a_reserved_code_reports_protocol() {
     );
 }
 
-/// A Close sent as the custom keepalive message is this side's close.
-#[tokio::test]
-async fn test_close_sent_as_the_keepalive_ends_local() {
-    let server_address = get_mock_address(echo_server).await;
-    let options = ConnectOptions::builder()
-        .keepalive_interval(Some(Duration::from_millis(50)))
-        .custom_keepalive_message(Some(Message::Close(None)))
-        .build();
-    let mut socketeer: Socketeer<RawCodec> =
-        Socketeer::connect_with(&format!("ws://{server_address}"), options)
-            .await
-            .unwrap();
-    let end = timeout(Duration::from_secs(2), socketeer.next_message())
-        .await
-        .expect("the connection did not end");
-    assert!(end.is_err());
-    let reason = socketeer.close_reason();
-    assert!(matches!(reason, Some(CloseReason::Local)), "got {reason:?}");
-}
-
 /// A Close sent as a raw close frame is this side's close, like any other.
 #[tokio::test]
 async fn test_close_sent_as_a_raw_frame_ends_local() {
@@ -1537,6 +1591,476 @@ async fn test_close_the_peer_drops_is_local() {
     )
     .await;
     assert!(matches!(reason, Some(CloseReason::Local)), "got {reason:?}");
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_kept_by_pongs_after_the_loop_stalls() {
+    // A stalled runtime leaves the idle clock stale. The keepalive the loop
+    // then sends must still get its full timeout, not race an already-due
+    // silence check. Each connection's loop picks between the two at random,
+    // so several connections make a regression all but certain to show.
+    let mut connections = Vec::new();
+    for _ in 0..10 {
+        let server_address = get_mock_address(echo_server).await;
+        let socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+        connections.push(socketeer);
+    }
+    sleep(KEEPALIVE / 2).await;
+    // Block the single-threaded runtime past one interval plus the timeout.
+    std::thread::sleep((KEEPALIVE + KEEPALIVE_TIMEOUT) * 2);
+    let results = futures::future::join_all(
+        connections
+            .iter_mut()
+            .map(|socketeer| timeout(KEEPALIVE_TIMEOUT * 2, socketeer.next_message())),
+    )
+    .await;
+    for result in results {
+        assert!(
+            result.is_err(),
+            "a peer that answers pings must not be ended: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_kept_by_data_without_pongs() {
+    // Frames arrive slower than the keepalive interval, so keepalives go out
+    // and are never ponged, but each frame lands inside the timeout.
+    const { assert!(support::CHATTY_PERIOD.as_millis() > KEEPALIVE.as_millis()) };
+    const { assert!(support::CHATTY_PERIOD.as_millis() < KEEPALIVE_TIMEOUT.as_millis()) };
+    let server_address = get_mock_address(support::chatty_server).await;
+    let mut socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    for i in 0..support::CHATTY_FRAMES {
+        assert_eq!(
+            socketeer.next_message().await.unwrap(),
+            EchoControlMessage::Message(format!("tick-{i}"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_kept_by_custom_keepalive_reply() {
+    // echo_server echoes the custom keepalive back as a Text frame; no Pong.
+    let keepalive = EchoControlMessage::Message("tic".into());
+    let options = ConnectOptions::builder()
+        .keepalive(
+            Keepalive::every(KEEPALIVE)
+                .message(KeepaliveMessage::Text(
+                    serde_json::to_string(&keepalive).unwrap().into(),
+                ))
+                .timeout(KEEPALIVE_TIMEOUT),
+        )
+        .build();
+    let mut socketeer: Socketeer<EchoJson> = Socketeer::connect_with(
+        &format!("ws://{}", get_mock_address(echo_server).await),
+        options,
+    )
+    .await
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    while started.elapsed() < KEEPALIVE_TIMEOUT * 4 {
+        assert_eq!(socketeer.next_message().await.unwrap(), keepalive);
+    }
+    socketeer.close().await.unwrap();
+}
+
+/// A peer that ignores the custom keepalive and only answers Pings, as a
+/// standard server does: the timeout sends a Ping with the custom message, so
+/// the peer is kept.
+#[tokio::test]
+async fn test_keepalive_timeout_kept_by_a_peer_that_ignores_the_custom_keepalive() {
+    let options = ConnectOptions::builder()
+        .keepalive(
+            Keepalive::every(KEEPALIVE)
+                .message(KeepaliveMessage::Text("tic".into()))
+                .timeout(KEEPALIVE_TIMEOUT),
+        )
+        .build();
+    let socketeer: Socketeer<RawCodec> =
+        Socketeer::connect_with(&fast_reader_that_pongs(), options)
+            .await
+            .unwrap();
+    let (_tx, mut rx) = socketeer.split();
+    let next = timeout(KEEPALIVE_TIMEOUT * 4, rx.next_raw_message()).await;
+    assert!(
+        next.is_err(),
+        "a peer that answers pings was ended: {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_paused_under_backpressure() {
+    // Small buffer (2) < burst (5): the loop holds burst-2 and stops reading.
+    // The consumer stays away far longer than the timeout; the live peer's
+    // pongs sit unread behind the burst, so only the backpressure exemption
+    // keeps the connection up.
+    let server_address = get_mock_address(support::backpressure_probe_server).await;
+    let mut socketeer: Socketeer<EchoJson, NoopHandler, 2> =
+        connect_with_deadline(server_address).await;
+    sleep(KEEPALIVE_TIMEOUT * 4).await;
+
+    let mut received = Vec::new();
+    for _ in 0..5 {
+        match socketeer.next_message().await.unwrap() {
+            EchoControlMessage::Message(s) => received.push(s),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    assert_eq!(
+        received,
+        vec!["burst-0", "burst-1", "burst-2", "burst-3", "burst-4"]
+    );
+    assert_eq!(
+        socketeer.next_message().await.unwrap(),
+        EchoControlMessage::Message("alive".to_string())
+    );
+    // Reading resumed against a live peer: the connection outlives a fresh timeout.
+    assert!(
+        timeout(KEEPALIVE_TIMEOUT * 2, socketeer.next_message())
+            .await
+            .is_err()
+    );
+    socketeer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_no_keepalive_timeout_keeps_silent_connection() {
+    // Default (None): a silent peer is not detected, as in 0.5.0.
+    let server_address = get_mock_address(support::never_reads).await;
+    let mut socketeer: Socketeer<EchoJson> =
+        Socketeer::connect_with(&format!("ws://{server_address}"), interval_options())
+            .await
+            .unwrap();
+    assert!(
+        timeout(KEEPALIVE_TIMEOUT * 4, socketeer.next_message())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_restarts_after_backpressure() {
+    // Buffer (2) < burst (3): burst-2 is held while the consumer is away, and
+    // keepalives sent meanwhile go unanswered. Once the consumer reads again
+    // the timeout starts over: the peer gets a full timeout before the
+    // connection is ended, not an instant failure from time spent waiting on
+    // the consumer.
+    let server_address = get_mock_address(support::burst_then_silent_server).await;
+    let mut socketeer: Socketeer<EchoJson, NoopHandler, 2> =
+        connect_with_deadline(server_address).await;
+    sleep(KEEPALIVE_TIMEOUT * 4).await;
+
+    for i in 0..3 {
+        assert_eq!(
+            socketeer.next_message().await.unwrap(),
+            EchoControlMessage::Message(format!("burst-{i}"))
+        );
+    }
+    assert!(
+        timeout(KEEPALIVE_TIMEOUT / 2, socketeer.next_message())
+            .await
+            .is_err(),
+        "the timeout must start over when reading resumes"
+    );
+    let result = timeout(KEEPALIVE_TIMEOUT * 2, socketeer.next_message())
+        .await
+        .expect("the silent peer is still detected after the restart");
+    assert!(result.as_ref().is_err_and(timed_out), "got {result:?}");
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_detects_silent_peer_despite_outgoing_sends() {
+    // The consumer sends more often than the keepalive interval. Outgoing
+    // traffic must not postpone the keepalive that detects the dead peer.
+    let server_address = get_mock_address(support::never_reads).await;
+    let socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    let (tx, mut rx) = socketeer.split();
+    let sender = tokio::spawn(async move {
+        loop {
+            if let Err(error) = tx
+                .send_unconfirmed(EchoControlMessage::Message("x".into()))
+                .await
+            {
+                return error;
+            }
+            sleep(KEEPALIVE / 3).await;
+        }
+    });
+    let received = timeout(DETECTION_BUDGET, rx.next_message())
+        .await
+        .expect("a silent peer must be detected within interval + timeout");
+    let sent = timeout(DETECTION_BUDGET, sender)
+        .await
+        .expect("the sender sees the ended connection")
+        .unwrap();
+    // The timeout is sticky: both halves report it.
+    assert!(
+        received.as_ref().is_err_and(timed_out) && timed_out(&sent),
+        "received {received:?}, sent {sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_kept_by_data_while_send_blocks() {
+    // The consumer uploads large frames to a live peer that drains slowly, so
+    // the loop's socket write blocks for longer than the timeout while the
+    // peer's ticks wait unread. A frame already waiting when the write returns
+    // is an answer: the connection must not be ended.
+    let server_address = get_mock_address(support::ticking_slow_reader).await;
+    let socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    let (tx, mut rx) = socketeer.split();
+    let sender = flood(tx);
+    let reader = async {
+        loop {
+            if let Err(error) = rx.next_message().await {
+                return error;
+            }
+        }
+    };
+    let outcome = timeout(Duration::from_secs(10), reader).await;
+    sender.abort();
+    assert!(outcome.is_err(), "a live peer was ended: {outcome:?}");
+}
+
+/// A timeout of `Duration::MAX` means "effectively never": the connection must
+/// stay usable after keepalives are sent to a live echo peer, and still close.
+#[tokio::test]
+async fn test_keepalive_timeout_duration_max_keeps_connection() {
+    let server_address = get_mock_address(echo_server).await;
+    let options = ConnectOptions::builder()
+        .keepalive(Keepalive::every(KEEPALIVE).timeout(Duration::MAX))
+        .build();
+    let mut socketeer: Socketeer<EchoJson> =
+        Socketeer::connect_with(&format!("ws://{server_address}"), options)
+            .await
+            .unwrap();
+    sleep(KEEPALIVE * 4).await;
+    let message = EchoControlMessage::Message("still here".to_string());
+    socketeer.send(message.clone()).await.unwrap();
+    assert_eq!(socketeer.next_message().await.unwrap(), message);
+    socketeer.close().await.unwrap();
+}
+
+/// A huge keepalive interval with a timeout set must not kill the connection.
+#[tokio::test]
+async fn test_keepalive_interval_duration_max_with_timeout_keeps_connection() {
+    let server_address = get_mock_address(echo_server).await;
+    let options = ConnectOptions::builder()
+        .keepalive(Keepalive::every(Duration::MAX).timeout(Duration::from_secs(1)))
+        .build();
+    let mut socketeer: Socketeer<EchoJson> =
+        Socketeer::connect_with(&format!("ws://{server_address}"), options)
+            .await
+            .unwrap();
+    sleep(Duration::from_millis(100)).await;
+    let message = EchoControlMessage::Message("still here".to_string());
+    socketeer.send(message.clone()).await.unwrap();
+    assert_eq!(socketeer.next_message().await.unwrap(), message);
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_survives_close_for_send_clones() {
+    let server_address = get_mock_address(support::never_reads).await;
+    let socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    let (tx, rx) = socketeer.split();
+    let tx_clone = tx.clone();
+    let socketeer = rx.reunite(tx).unwrap();
+    sleep(DETECTION_BUDGET * 2).await;
+    let closed = socketeer.close().await;
+    assert!(
+        closed.as_ref().is_err_and(reason_timed_out),
+        "close: {closed:?}"
+    );
+    let sent = tx_clone
+        .send(EchoControlMessage::Message("late".into()))
+        .await;
+    assert!(sent.as_ref().is_err_and(timed_out), "clone send: {sent:?}");
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_reported_to_every_handle() {
+    let server_address = get_mock_address(support::never_reads).await;
+    let socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    let (tx, mut rx) = socketeer.split();
+    let other_tx = tx.clone();
+    sleep(DETECTION_BUDGET).await;
+
+    let first = tx.send(EchoControlMessage::Message("late".into())).await;
+    assert!(first.as_ref().is_err_and(timed_out), "got {first:?}");
+    let second = other_tx
+        .send_unconfirmed(EchoControlMessage::Message("late".into()))
+        .await;
+    assert!(second.as_ref().is_err_and(timed_out), "got {second:?}");
+    let closed = tx.close().await;
+    assert!(
+        closed.as_ref().is_err_and(reason_timed_out),
+        "got {closed:?}"
+    );
+
+    // The stream reports the cause once, then ends.
+    let item = rx.next().await;
+    assert!(
+        matches!(&item, Some(Err(e)) if timed_out(e)),
+        "got {item:?}"
+    );
+    assert!(rx.next().await.is_none());
+}
+
+/// Floods a peer that never reads with 1 MiB frames until the connection ends,
+/// so the loop's socket write blocks once the kernel buffers fill.
+fn flood(tx: socketeer::SocketeerTx<EchoJson>) -> tokio::task::JoinHandle<CloseReason> {
+    // Encode once: clones of a text frame share its buffer, so the flood costs
+    // the test's single thread nothing beyond the sends themselves.
+    let frame = Message::text("x".repeat(1 << 20));
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = tx.send_raw_unconfirmed(frame.clone()).await {
+                return error;
+            }
+        }
+    })
+}
+
+/// Floods `socketeer`'s peer so the loop's socket write blocks, and returns
+/// the first thing the receive half reads, which must come within `budget`.
+async fn read_while_flooding(
+    socketeer: Socketeer<EchoJson>,
+    budget: Duration,
+) -> Result<EchoControlMessage, Error> {
+    let (tx, mut rx) = socketeer.split();
+    let sender = flood(tx);
+    let received = timeout(budget, rx.next_message())
+        .await
+        .expect("the connection must end within the budget while a write blocks");
+    sender.abort();
+    received
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_detects_silent_peer_while_write_blocks() {
+    // The write blocks before any keepalive goes out: a dead peer is held to
+    // one interval plus the timeout of inbound silence.
+    let server_address = get_mock_address(support::never_reads).await;
+    let socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    let received = read_while_flooding(socketeer, DETECTION_BUDGET * 2).await;
+    assert!(received.as_ref().is_err_and(timed_out), "got {received:?}");
+}
+
+/// Without keepalives, a data frame the peer sends while the loop's write is
+/// blocked is still delivered: a blocked write never blocks reading.
+#[tokio::test]
+async fn test_data_delivered_while_write_blocks_without_keepalives() {
+    let tick = EchoControlMessage::Message("tick".into());
+    let frame = Message::text(serde_json::to_string(&tick).unwrap());
+    let server_address =
+        get_mock_address(move |ws| support::control_then_silent(ws, frame.clone())).await;
+    let options = ConnectOptions::builder().no_keepalive().build();
+    let socketeer: Socketeer<EchoJson> =
+        Socketeer::connect_with(&format!("ws://{server_address}"), options)
+            .await
+            .unwrap();
+    let received = read_while_flooding(socketeer, support::CONTROL_FRAME_DELAY * 4).await;
+    assert_eq!(received.unwrap(), tick);
+}
+
+/// Floods a peer that sends one control `frame` while the write is blocked
+/// and then goes silent, and returns what the receive half reads.
+async fn read_after_control_frame(frame: Message) -> Result<EchoControlMessage, Error> {
+    let server_address =
+        get_mock_address(move |ws| support::control_then_silent(ws, frame.clone())).await;
+    let socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    read_while_flooding(
+        socketeer,
+        support::CONTROL_FRAME_DELAY + DETECTION_BUDGET * 2,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_detects_silent_peer_after_ping_while_write_blocks() {
+    let received = read_after_control_frame(Message::Ping(Bytes::new())).await;
+    assert!(received.as_ref().is_err_and(timed_out), "got {received:?}");
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_detects_silent_peer_after_pong_while_write_blocks() {
+    let received = read_after_control_frame(Message::Pong(Bytes::new())).await;
+    assert!(received.as_ref().is_err_and(timed_out), "got {received:?}");
+}
+
+/// A Close from a peer that then stops reading, received while a write
+/// blocks, ends the connection as the peer's close within the deadline.
+#[tokio::test]
+async fn test_peer_close_while_write_blocks_ends_within_deadline() {
+    let received = read_after_control_frame(Message::Close(None)).await;
+    assert!(
+        matches!(
+            received,
+            Err(Error::Closed {
+                reason: CloseReason::Peer { frame: None, .. }
+            })
+        ),
+        "got {received:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_detects_silent_peer_when_write_blocks_after_keepalive() {
+    // A keepalive goes out unanswered first, arming the deadline; the write
+    // that then blocks must not hide it.
+    let server_address = get_mock_address(support::never_reads).await;
+    let socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    sleep(KEEPALIVE * 2).await;
+    let received = read_while_flooding(socketeer, DETECTION_BUDGET * 2).await;
+    assert!(received.as_ref().is_err_and(timed_out), "got {received:?}");
+}
+
+/// A burst fills a two-frame receive buffer while a write to the peer blocks,
+/// then the peer goes silent. Once the consumer drains the buffer, it must get
+/// every frame and then the timeout. `flood_first` blocks the write before the
+/// burst lands rather than while a frame waits for room.
+async fn assert_detected_after_buffer_drains(flood_first: bool) {
+    let server_address = get_mock_address(support::burst_then_silent_server).await;
+    let socketeer: Socketeer<EchoJson, NoopHandler, 2> =
+        connect_with_deadline(server_address).await;
+    let (tx, mut rx) = socketeer.split();
+    if !flood_first {
+        // Let the burst land, so its last frame waits for room.
+        sleep(Duration::from_millis(30)).await;
+    }
+    let sender = flood(tx);
+    sleep(Duration::from_millis(30)).await;
+    let started = tokio::time::Instant::now();
+    let outcome = timeout(DETECTION_BUDGET * 4, async {
+        let mut got = Vec::new();
+        loop {
+            match rx.next_message().await {
+                Ok(m) => got.push(m),
+                Err(e) => return (got, e),
+            }
+        }
+    })
+    .await;
+    let elapsed = started.elapsed();
+    sender.abort();
+    let (got, error) = outcome.unwrap_or_else(|_| {
+        panic!(
+            "consumer drained its buffer but the silent peer was not detected within {:?}",
+            DETECTION_BUDGET * 4
+        )
+    });
+    assert_eq!(got.len(), 3, "a frame was lost: {got:?}");
+    assert!(timed_out(&error), "got {error:?} after {elapsed:?}");
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_detects_silent_peer_after_buffer_drains_mid_write() {
+    assert_detected_after_buffer_drains(false).await;
+}
+
+#[tokio::test]
+async fn test_keepalive_timeout_detects_silent_peer_after_buffer_fills_mid_write() {
+    assert_detected_after_buffer_drains(true).await;
 }
 
 /// A stream that ends on a peer close leaves the peer's close frame readable
@@ -1733,7 +2257,7 @@ async fn test_close_after_the_peer_closed_succeeds() {
 #[tokio::test]
 async fn test_socket_failure_ahead_of_a_queued_close_is_reported() {
     let server_address = get_mock_address(support::reset_after_first_frame).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<EchoJson> =
         Socketeer::connect_with(&format!("ws://{server_address}"), options)
             .await
@@ -1895,7 +2419,7 @@ async fn test_a_cancelled_handshake_read_keeps_the_peers_close() {
 /// A connection that ended with a socket failure while a frame was held.
 async fn ended_with_held_frame() -> Socketeer<RawCodec, NoopHandler, 1> {
     let server_address = get_mock_address(support::three_frames_then_reset).await;
-    let options = ConnectOptions::builder().keepalive_interval(None).build();
+    let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<RawCodec, NoopHandler, 1> = Socketeer::connect_with_codec(
         &format!("ws://{server_address}"),
         options,
@@ -1984,7 +2508,7 @@ fn close_out_then_runtime_shutdown_is_local() {
         .build()
         .unwrap();
     let (tx, rx, closed) = loop_runtime.block_on(async {
-        let options = ConnectOptions::builder().keepalive_interval(None).build();
+        let options = ConnectOptions::builder().no_keepalive().build();
         let socketeer: Socketeer<RawCodec> =
             Socketeer::connect_with(&format!("ws://{server_address}"), options)
                 .await
@@ -2014,7 +2538,7 @@ fn test_a_held_frame_survives_a_runtime_shutdown() {
         .build()
         .unwrap();
     let (tx, mut rx) = loop_runtime.block_on(async {
-        let options = ConnectOptions::builder().keepalive_interval(None).build();
+        let options = ConnectOptions::builder().no_keepalive().build();
         let socketeer: Socketeer<RawCodec, NoopHandler, 1> =
             Socketeer::connect_with(&format!("ws://{server_address}"), options)
                 .await
@@ -2065,7 +2589,7 @@ fn test_a_send_in_flight_at_runtime_shutdown_reports_the_recorded_reason() {
             .build()
             .unwrap();
         let (tx, rx) = loop_runtime.block_on(async {
-            let options = ConnectOptions::builder().keepalive_interval(None).build();
+            let options = ConnectOptions::builder().no_keepalive().build();
             let socketeer: Socketeer<RawCodec> =
                 Socketeer::connect_with(&format!("ws://{server_address}"), options)
                     .await
@@ -2106,4 +2630,396 @@ fn test_a_send_in_flight_at_runtime_shutdown_reports_the_recorded_reason() {
              the recorded reason is {recorded:?}"
         );
     }
+}
+
+/// A live peer on its own OS thread, so it keeps reading while the client's
+/// runtime is blocked: it reads every frame as fast as it can, answers each
+/// Ping with a Pong, and sends nothing else.
+fn fast_reader_that_pongs() -> String {
+    use tokio_tungstenite::tungstenite::{self, protocol::WebSocketConfig};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let config = WebSocketConfig::default()
+            .max_frame_size(None)
+            .max_message_size(None);
+        let mut ws = tungstenite::accept_with_config(tcp, Some(config)).unwrap();
+        while ws.read().is_ok() {}
+    });
+    format!("ws://{address}")
+}
+
+/// A live peer on its own OS thread that takes an upload steadily, 64 KiB
+/// every 10 ms, and sends nothing.
+fn slow_steady_reader() -> String {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut ws = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
+        let tcp = ws.get_mut();
+        let mut buf = vec![0u8; 64 << 10];
+        while matches!(tcp.read(&mut buf), Ok(read) if read > 0) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    format!("ws://{address}")
+}
+
+/// A peer's Ping is answered with a Pong echoing its payload, as RFC 6455
+/// requires.
+#[tokio::test]
+async fn test_ping_answered_with_an_echo() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (answered, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut ws = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
+        ws.send(Message::Ping(Bytes::from_static(b"are you there")))
+            .unwrap();
+        while let Ok(frame) = ws.read() {
+            if let Message::Pong(payload) = frame {
+                answered.send(payload).unwrap();
+                break;
+            }
+        }
+    });
+    let options = ConnectOptions::builder().no_keepalive().build();
+    let _socketeer: Socketeer<RawCodec> =
+        Socketeer::connect_with(&format!("ws://{address}"), options)
+            .await
+            .unwrap();
+    let payload = tokio::task::spawn_blocking(move || answer.recv_timeout(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    assert_eq!(payload.unwrap(), Bytes::from_static(b"are you there"));
+}
+
+const UPLOAD_BYTES: usize = 8 << 20;
+
+/// Uploads one large frame to the peer at `url`, blocking the runtime for
+/// `stall` while it is in flight, then checks that the upload succeeds and
+/// the peer is kept.
+async fn upload_keeps_the_peer(url: &str, stall: Duration) {
+    let socketeer: Socketeer<RawCodec> = Socketeer::connect_with(url, deadline_options())
+        .await
+        .unwrap();
+    let (tx, mut rx) = socketeer.split();
+    let upload = tokio::spawn({
+        let tx = tx.clone();
+        async move { tx.send_raw(Message::binary(vec![0u8; UPLOAD_BYTES])).await }
+    });
+    sleep(Duration::from_millis(5)).await;
+    std::thread::sleep(stall);
+    let upload = timeout(Duration::from_secs(5), upload)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(upload.is_ok(), "upload: {upload:?}");
+    let next = timeout(KEEPALIVE_TIMEOUT * 4, rx.next_raw_message()).await;
+    assert!(
+        next.is_err(),
+        "a live peer that answers pings was ended: {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_upload_to_a_live_peer_keeps_it() {
+    upload_keeps_the_peer(&fast_reader_that_pongs(), Duration::ZERO).await;
+}
+
+/// A runtime stall past one interval plus the timeout while an upload is in
+/// flight: the live peer took the bytes meanwhile, so it is kept.
+#[tokio::test]
+async fn test_stall_during_an_upload_keeps_a_live_peer() {
+    upload_keeps_the_peer(
+        &fast_reader_that_pongs(),
+        (KEEPALIVE + KEEPALIVE_TIMEOUT) * 2,
+    )
+    .await;
+}
+
+/// One frame that takes several times one interval plus the timeout to
+/// send, to a peer taking it steadily: the peer is heard as it takes the
+/// bytes. The frame is far larger than loopback's socket buffers.
+#[tokio::test]
+async fn test_slow_upload_to_a_live_peer_completes() {
+    const INTERVAL: Duration = Duration::from_millis(100);
+    const TIMEOUT: Duration = Duration::from_millis(300);
+    let options = ConnectOptions::builder()
+        .keepalive(Keepalive::every(INTERVAL).timeout(TIMEOUT))
+        .build();
+    let socketeer: Socketeer<RawCodec> = Socketeer::connect_with(&slow_steady_reader(), options)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let upload = socketeer
+        .send_raw(Message::binary(vec![0u8; 16 << 20]))
+        .await;
+    let took = started.elapsed();
+    assert!(upload.is_ok(), "upload after {took:?}: {upload:?}");
+    assert!(
+        took > (INTERVAL + TIMEOUT) * 2,
+        "the upload took only {took:?}"
+    );
+}
+
+/// The largest `Duration` that can be added to `now` without overflowing.
+fn headroom(now: std::time::Instant) -> Duration {
+    let (mut lo, mut hi) = (Duration::ZERO, Duration::MAX);
+    while lo < hi {
+        let mid = hi.saturating_sub(hi.abs_diff(lo) / 2);
+        if now.checked_add(mid).is_some() {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(Duration::from_nanos(1));
+        }
+    }
+    lo
+}
+
+/// An interval whose deadline is representable but within tokio's timer
+/// rounding of the largest `Instant` never falls due, like one too large to
+/// represent. Each echoed frame moves the deadline, sweeping it through that
+/// last millisecond.
+#[tokio::test]
+async fn test_keepalive_interval_at_the_end_of_time_never_falls_due() {
+    let server_address = get_mock_address(echo_server).await;
+    let interval = headroom(std::time::Instant::now())
+        .checked_sub(Duration::from_millis(200))
+        .unwrap();
+    let options = ConnectOptions::builder()
+        .keepalive(Keepalive::every(interval))
+        .build();
+    let mut socketeer: Socketeer<EchoJson> =
+        Socketeer::connect_with(&format!("ws://{server_address}"), options)
+            .await
+            .unwrap();
+    let started = std::time::Instant::now();
+    let mut round_trips = 0u32;
+    while started.elapsed() < Duration::from_secs(1) {
+        let message = EchoControlMessage::Message(format!("m{round_trips}"));
+        let sent = socketeer.send(message.clone()).await;
+        assert!(sent.is_ok(), "after {round_trips} round trips: {sent:?}");
+        let echoed = timeout(Duration::from_secs(2), socketeer.next_message())
+            .await
+            .expect("no echo");
+        assert!(
+            matches!(&echoed, Ok(m) if *m == message),
+            "after {round_trips} round trips: {echoed:?}"
+        );
+        round_trips += 1;
+    }
+}
+
+/// A Close read while a write blocks ends the connection as the peer's even
+/// when the peer then resets, failing that write.
+#[tokio::test]
+async fn test_close_read_while_write_blocks_is_peer_when_the_write_fails() {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let server_address = get_mock_address(support::close_then_reset_while_unread).await;
+    // A deadline far beyond the test, so only the peer can end the connection.
+    let options = ConnectOptions::builder()
+        .keepalive(Keepalive::every(Duration::from_secs(5)).timeout(Duration::from_secs(5)))
+        .build();
+    let socketeer: Socketeer<EchoJson> =
+        Socketeer::connect_with(&format!("ws://{server_address}"), options)
+            .await
+            .unwrap();
+    let (tx, mut rx) = socketeer.split();
+    let sender = flood(tx);
+    let received = timeout(
+        support::CLOSE_WHILE_FLOODED_DELAY + Duration::from_secs(3),
+        rx.next_message(),
+    )
+    .await
+    .expect("the connection must end once the peer resets");
+    let reason = timeout(Duration::from_secs(1), sender)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&reason, CloseReason::Peer { frame: Some(frame), .. } if frame.code == CloseCode::Away),
+        "reason {reason:?}; receive got {received:?}"
+    );
+}
+
+/// A peer still sending one message as continuation frames is heard: the
+/// message takes longer than interval + timeout to arrive, and arrives whole.
+#[tokio::test]
+async fn test_keepalive_timeout_kept_by_continuation_frames() {
+    let server_address = get_mock_address(support::slow_fragments).await;
+    let mut socketeer: Socketeer<RawCodec> = connect_with_deadline(server_address).await;
+    let received = timeout(DETECTION_BUDGET * 4, socketeer.next_message())
+        .await
+        .expect("the message must arrive");
+    let expected = format!("a{}", "b".repeat(support::SLOW_PIECES));
+    assert!(
+        matches!(&received, Ok(Message::Text(text)) if text.as_str() == expected),
+        "got {received:?}"
+    );
+}
+
+/// A peer whose one frame is still arriving, a byte at a time, is heard: the
+/// frame takes longer than interval + timeout to arrive, and arrives whole.
+#[tokio::test]
+async fn test_keepalive_timeout_kept_by_a_frame_still_arriving() {
+    let server_address = get_mock_address(support::slow_frame).await;
+    let mut socketeer: Socketeer<RawCodec> = connect_with_deadline(server_address).await;
+    let received = timeout(DETECTION_BUDGET * 4, socketeer.next_message())
+        .await
+        .expect("the frame must arrive");
+    let expected = "b".repeat(support::SLOW_PIECES);
+    assert!(
+        matches!(&received, Ok(Message::Text(text)) if text.as_str() == expected),
+        "got {received:?}"
+    );
+}
+
+/// Contracts 2 and 4: bytes of a frame that reached the socket before the
+/// deadline, while the runtime could not run the loop, keep the connection,
+/// and the frame they begin is delivered. From an instant taken once every
+/// connection is open (each opened up to 300 ms before it): each keepalive
+/// goes out by 400 ms, each deadline falls between 500 and 800 ms, the frame
+/// starts at 500 ms, and the runtime is blocked from 450 to 1100 ms, so it
+/// resumes with the deadline and part of the frame both ready, and `select!`
+/// picks one at random. Hence thirty connections.
+#[tokio::test]
+async fn test_keepalive_timeout_kept_by_bytes_waiting_at_the_deadline() {
+    const INTERVAL: Duration = Duration::from_millis(400);
+    let options = || {
+        ConnectOptions::builder()
+            .keepalive(Keepalive::every(INTERVAL).timeout(INTERVAL))
+            .build()
+    };
+    let opened = std::time::Instant::now();
+    let mut connections = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..30 {
+        let (url, peer) = support::frame_split_across_a_stall();
+        let socketeer: Socketeer<RawCodec> =
+            Socketeer::connect_with(&url, options()).await.unwrap();
+        connections.push(socketeer);
+        peers.push(peer);
+    }
+    let epoch = std::time::Instant::now();
+    assert!(
+        epoch - opened < Duration::from_millis(300),
+        "opening the connections took {:?}",
+        epoch - opened
+    );
+    for peer in &peers {
+        peer.send(epoch).unwrap();
+    }
+    let since_epoch =
+        |at: Duration| (epoch + at).saturating_duration_since(std::time::Instant::now());
+    sleep(since_epoch(Duration::from_millis(450))).await;
+    std::thread::sleep(since_epoch(Duration::from_millis(1100)));
+    let results = futures::future::join_all(
+        connections
+            .iter_mut()
+            .map(|socketeer| timeout(Duration::from_secs(1), socketeer.next_raw_message())),
+    )
+    .await;
+    for (i, result) in results.into_iter().enumerate() {
+        assert!(
+            matches!(&result, Ok(Ok(Message::Binary(bytes))) if bytes.len() == support::SPLIT_FRAME_LENGTH),
+            "connection {i}: got {result:?}"
+        );
+    }
+}
+
+/// Contract 1 with contract 2: a keepalive goes out one interval after the
+/// peer was last heard, and any bytes of a frame count as hearing it. A peer
+/// whose one frame arrives a byte every 20 ms, well inside a 100 ms interval,
+/// is heard throughout, so no keepalive is owed while the frame arrives.
+#[tokio::test]
+async fn test_no_keepalive_while_a_frame_arrives_faster_than_the_interval() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const INTERVAL: Duration = Duration::from_millis(100);
+    const BYTE_EVERY: Duration = Duration::from_millis(20);
+    const LENGTH: u8 = 40;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<usize>();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(tokio_tungstenite::MaybeTlsStream::Plain(tcp))
+            .await
+            .unwrap();
+        let mut tcp = support::into_tcp(ws);
+        // Each byte goes out as written, not batched by Nagle's algorithm.
+        tcp.set_nodelay(true).unwrap();
+        tcp.write_all(&[0x81, LENGTH]).await.unwrap();
+        for _ in 0..LENGTH {
+            sleep(BYTE_EVERY).await;
+            tcp.write_all(b"b").await.unwrap();
+        }
+        // Bytes the client sent while the frame was arriving, left unread
+        // until now. It sends only keepalives, each an empty masked Ping of
+        // 6 bytes.
+        let mut buf = [0u8; 1024];
+        let sent = timeout(Duration::from_millis(20), tcp.read(&mut buf))
+            .await
+            .map_or(0, Result::unwrap);
+        let _ = done_tx.send(sent);
+        sleep(Duration::from_secs(2)).await;
+    });
+    let options = ConnectOptions::builder()
+        .keepalive(Keepalive::every(INTERVAL))
+        .build();
+    let mut socketeer: Socketeer<RawCodec> =
+        Socketeer::connect_with(&format!("ws://{address}"), options)
+            .await
+            .unwrap();
+    let received = timeout(Duration::from_secs(5), socketeer.next_raw_message())
+        .await
+        .expect("the frame must arrive");
+    assert!(
+        matches!(&received, Ok(Message::Text(t)) if t.len() == usize::from(LENGTH)),
+        "got {received:?}"
+    );
+    let sent = done_rx.await.unwrap();
+    assert_eq!(
+        sent / 6,
+        0,
+        "{} keepalives went out while the peer was heard every {BYTE_EVERY:?} \
+         (interval {INTERVAL:?})",
+        sent / 6
+    );
+}
+
+/// A peer that never reads and, part-way through the silence, half-closes its
+/// side (TCP FIN, no bytes). The end of stream is not the peer heard
+/// (contract 2: a frame or bytes of one), so a peer last heard at the upgrade
+/// must be ended by about upgrade + interval + timeout (contract 3; contract
+/// 6: an ending read during a blocked write is handled when "the deadline
+/// fires").
+#[tokio::test]
+async fn test_end_of_stream_during_a_blocked_write_keeps_the_deadline() {
+    use tokio::io::AsyncWriteExt;
+    const FIN_AFTER: Duration = Duration::from_millis(180);
+    let server_address = get_mock_address(|ws| async move {
+        let mut tcp = support::into_tcp(ws);
+        sleep(FIN_AFTER).await;
+        let _ = tcp.shutdown().await;
+        sleep(Duration::from_secs(5)).await;
+        Ok(true)
+    })
+    .await;
+    let started = std::time::Instant::now();
+    let socketeer: Socketeer<EchoJson> = connect_with_deadline(server_address).await;
+    let received = read_while_flooding(socketeer, Duration::from_secs(3)).await;
+    let elapsed = started.elapsed();
+    assert!(received.is_err(), "got {received:?}");
+    // Tighter than `DETECTION_BUDGET`: a deadline the FIN moved would end it
+    // only at FIN_AFTER + interval + timeout.
+    let bound = KEEPALIVE + KEEPALIVE_TIMEOUT + Duration::from_millis(100);
+    assert!(
+        elapsed <= bound,
+        "silent peer last heard at the upgrade ended after {elapsed:?} (> {bound:?}): {received:?}"
+    );
 }

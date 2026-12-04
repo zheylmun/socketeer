@@ -74,6 +74,11 @@ pub enum CloseReason {
         /// instead, with tungstenite's reason text in place of the peer's.
         frame: Option<CloseFrame>,
     },
+    /// The peer stayed silent past the keepalive deadline after connecting
+    /// returned, so it was presumed dead and ended. When that deadline falls,
+    /// and why connecting itself is not covered, is set out under
+    /// [`Keepalive::timeout`](crate::Keepalive::timeout).
+    KeepaliveTimeout,
     /// The socket failed.
     Socket(Arc<tungstenite::Error>),
     /// The handles that send, or the one that receives, were dropped without
@@ -99,6 +104,7 @@ impl fmt::Display for CloseReason {
             Self::Local => f.write_str("closed by this side"),
             Self::Peer { frame: Some(frame) } => write!(f, "closed by the peer ({frame})"),
             Self::Peer { frame: None } => f.write_str("closed by the peer"),
+            Self::KeepaliveTimeout => f.write_str("peer silent past the keepalive deadline"),
             Self::Socket(_) => f.write_str("socket failed"),
             Self::Dropped => f.write_str("abandoned without closing"),
         }

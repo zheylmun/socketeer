@@ -8,26 +8,24 @@ mod handler;
 mod mock_server;
 mod socket_loop;
 mod split;
+mod stamped;
 
 pub use bytes::Bytes;
 #[cfg(feature = "msgpack")]
 pub use codec::MsgPackCodec;
 pub use codec::{Codec, JsonCodec, RawCodec};
-pub use config::{ConnectOptions, ConnectOptionsBuilder};
+pub use config::{ConnectOptions, ConnectOptionsBuilder, Keepalive, KeepaliveMessage};
 pub use error::{CloseReason, Error};
 pub use handler::{ConnectionHandler, HandshakeContext, NoopHandler};
 #[cfg(all(feature = "mocking", feature = "msgpack"))]
 pub use mock_server::msgpack_echo_server;
 #[cfg(feature = "mocking")]
-pub use mock_server::{EchoControlMessage, auth_echo_server, echo_server, get_mock_address};
+pub use mock_server::{
+    EchoControlMessage, WebSocketStreamType, auth_echo_server, echo_server, get_mock_address,
+};
 pub use split::{ReuniteError, SocketeerRx, SocketeerTx};
 pub use tokio_tungstenite::tungstenite::{self, Message, http};
 
-/// The concrete `WebSocketStream` type the mock-server handlers operate on.
-/// Re-exported so downstream code can write custom servers for
-/// [`get_mock_address`]. Primarily useful with the `mocking` feature, which
-/// gates `get_mock_address` and the built-in test servers.
-pub use socket_loop::WebSocketStreamType;
 use socket_loop::{
     EndSlot, Inbound, LoopChannels, TxChannelPayload, poll_recv_raw, recv_raw, send_close,
     send_confirmed, socket_loop_split,
@@ -39,7 +37,6 @@ use std::task::{Context, Poll};
 
 use futures::{Stream, StreamExt};
 use tokio::sync::mpsc;
-use tokio_tungstenite::connect_async;
 
 #[cfg(feature = "tracing")]
 use tracing::{debug, info, instrument};
@@ -162,7 +159,8 @@ where
 
         let request = options.build_request(&url)?;
         #[allow(unused_variables)]
-        let (socket, response) = connect_async(request).await.map_err(Error::Connect)?;
+        let (socket, response, last_heard) =
+            stamped::connect(request).await.map_err(Error::Connect)?;
         #[cfg(feature = "tracing")]
         debug!("Connection Successful, connection info: \n{:#?}", response);
 
@@ -178,20 +176,12 @@ where
         let (tx_tx, tx_rx) = mpsc::channel::<TxChannelPayload>(CHANNEL_SIZE);
         let (rx_tx, rx_rx) = mpsc::channel::<Message>(CHANNEL_SIZE);
         let end_slot = Arc::<EndSlot>::default();
-        let keepalive_interval = options.keepalive_interval;
-        let keepalive_message = options.custom_keepalive_message.clone();
+        let keepalive = options.keepalive.clone();
         // Built before the task, so a task its runtime drops before it first
         // runs still records why its connection ended.
         let channels = LoopChannels::new(Arc::clone(&end_slot), tx_rx, rx_tx);
         let socket_handle = tokio::spawn(async move {
-            socket_loop_split(
-                channels,
-                sink,
-                stream,
-                keepalive_interval,
-                keepalive_message,
-            )
-            .await;
+            socket_loop_split(channels, sink, stream, keepalive, last_heard).await;
         });
         Ok(Socketeer {
             url,
@@ -332,6 +322,9 @@ where
     ///
     /// The handler's [`ConnectionHandler::on_disconnected`] is called before closing,
     /// and [`ConnectionHandler::on_connected`] is called after reconnecting.
+    /// The keepalive timeout does not bound reconnecting; see
+    /// [`Keepalive::timeout`].
+    ///
     /// # Errors
     /// - Any error [`Socketeer::connect_with_codec`] returns, for the new
     ///   connection

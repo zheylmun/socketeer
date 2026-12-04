@@ -1,5 +1,6 @@
+use bytes::Bytes;
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http};
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes, client::IntoClientRequest, http};
 use url::Url;
 
 use crate::Error;
@@ -14,28 +15,184 @@ use crate::Error;
 pub struct ConnectOptions {
     /// Extra HTTP headers for the WebSocket upgrade request (e.g., cookies, auth tokens).
     pub(crate) extra_headers: http::HeaderMap,
-    /// Idle timeout before sending a keepalive. `None` disables keepalives entirely.
-    /// Defaults to 2 seconds.
+    /// Keepalive settings; `None` disables keepalives.
+    pub(crate) keepalive: Option<Keepalive>,
+}
+
+/// When to probe an idle connection, with what, and how long to wait for the
+/// peer to answer. Set with [`ConnectOptionsBuilder::keepalive`].
+///
+/// Nothing is read from the peer while the receive buffer is full, with or
+/// without keepalives, so a peer's Close is seen only once the consumer reads
+/// again. Keepalives still go out meanwhile, so a peer that drops idle
+/// connections keeps this one.
+///
+/// # Hearing the peer
+///
+/// The peer is heard whenever the socket reads any bytes from it: any frame,
+/// not only a Pong, and any part of one still arriving. The peer taking bytes
+/// of a socket write that found the send buffer full counts too, since a
+/// link that has gone half-open takes nothing. Outgoing traffic alone does
+/// not count.
+///
+/// The peer taking bytes is seen only while a write waits for room, and only
+/// as often as TCP reports room, which it does in bursts. Bytes the socket
+/// has accepted but the peer has not yet taken are not seen at all, so after
+/// the last write the peer is next heard when its answer to a keepalive,
+/// queued behind those bytes, arrives.
+///
+/// # Examples
+///
+/// ```
+/// use socketeer::{ConnectOptions, Keepalive, KeepaliveMessage};
+/// use std::time::Duration;
+///
+/// let options = ConnectOptions::builder()
+///     .keepalive(
+///         Keepalive::every(Duration::from_secs(10))
+///             .message(KeepaliveMessage::Text("tic".into()))
+///             .timeout(Duration::from_secs(30)),
+///     )
+///     .build();
+/// # let _ = options;
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keepalive {
+    pub(crate) interval: Duration,
+    pub(crate) message: KeepaliveMessage,
+    pub(crate) timeout: Option<Duration>,
+}
+
+impl Keepalive {
+    /// The interval of [`Keepalive::default`], and so of
+    /// [`ConnectOptions::default`].
+    pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(2);
+
+    /// Send a keepalive, a [`KeepaliveMessage::Ping`] unless [`Self::message`]
+    /// replaces it, after `interval` with nothing
+    /// [heard from the peer](Self#hearing-the-peer).
     ///
-    /// Keepalives also keep the connection alive while the receive buffer is
-    /// full and the reader is applying backpressure; with keepalives disabled,
-    /// while the receive buffer is full the loop is not reading inbound frames
-    /// (so it will not observe a server close), and a consumer that stops
-    /// reading entirely can leave the connection parked until it resumes — in
-    /// addition to the server potentially dropping the idle connection.
-    pub(crate) keepalive_interval: Option<Duration>,
-    /// If set, send this message as the keepalive instead of a WebSocket Ping frame.
-    /// Useful for APIs that expect a custom keepalive payload — e.g. Interactive
-    /// Brokers' literal text `tic`, or a binary heartbeat in a msgpack protocol.
-    pub(crate) custom_keepalive_message: Option<Message>,
+    /// # Arguments
+    ///
+    /// * `interval` - time with nothing heard from the peer before a
+    ///   keepalive is sent; not zero. One too large for the clock to reach,
+    ///   such as [`Duration::MAX`], never falls due, so no keepalive is sent.
+    ///
+    /// # Panics
+    ///
+    /// If `interval` is zero, which would send keepalives back to back. To
+    /// send none, use [`ConnectOptionsBuilder::no_keepalive`].
+    #[must_use]
+    pub fn every(interval: Duration) -> Self {
+        assert!(!interval.is_zero(), "keepalive interval must be non-zero");
+        Self {
+            interval,
+            message: KeepaliveMessage::Ping,
+            timeout: None,
+        }
+    }
+
+    /// Send `message` as the keepalive instead of a [`KeepaliveMessage::Ping`],
+    /// for APIs that expect their own heartbeat, such as Interactive Brokers'
+    /// literal text `tic` or a binary heartbeat in a msgpack protocol. With
+    /// a [`Self::timeout`], an empty [`KeepaliveMessage::Ping`] goes with it,
+    /// so the timeout does not depend on the peer replying to `message`.
+    ///
+    /// # Arguments
+    ///
+    /// * `message` - the frame sent as each keepalive.
+    #[must_use]
+    pub fn message(mut self, message: KeepaliveMessage) -> Self {
+        self.message = message;
+        self
+    }
+
+    /// End the connection, with
+    /// [`CloseReason::KeepaliveTimeout`](crate::CloseReason::KeepaliveTimeout),
+    /// once the peer has been silent too long: a peer
+    /// [last heard](Self#hearing-the-peer) at `t` is ended by about `t` + the
+    /// [`Self::every`] interval + `timeout`. Without a timeout, a silent peer
+    /// is never detected.
+    ///
+    /// A message that takes longer than `timeout` to arrive therefore does
+    /// not end the connection, and a dead peer is ended within the same
+    /// bound. An upload keeps a live peer only while the peer is seen taking
+    /// bytes at least once per `timeout`, and drains what is buffered within
+    /// the interval + `timeout` after the last write. For a peer that reads
+    /// slowly, set `timeout` above the time it takes to drain a full send
+    /// buffer.
+    ///
+    /// The bound is suspended while the receive buffer is full, since the
+    /// connection is not read then: once reading resumes the peer has
+    /// `timeout` again, so a slow consumer is not taken for a dead peer.
+    ///
+    /// The bound starts once connecting returns. The TCP connect, the
+    /// WebSocket upgrade and
+    /// [`ConnectionHandler::on_connected`](crate::ConnectionHandler::on_connected)
+    /// are not covered, so where a half-open link must not hang them, wrap
+    /// [`Socketeer::connect_with`](crate::Socketeer::connect_with) or
+    /// [`Socketeer::reconnect`](crate::Socketeer::reconnect) in
+    /// [`tokio::time::timeout`].
+    ///
+    /// # Arguments
+    ///
+    /// * `timeout` - how long the peer may stay silent after a keepalive; not
+    ///   zero. One too large for the clock to reach, such as [`Duration::MAX`],
+    ///   never falls due, so no peer is ended. It counts from a keepalive, so
+    ///   with a [`Self::every`] interval that never falls due, no peer is
+    ///   ended either.
+    ///
+    /// # Panics
+    ///
+    /// If `timeout` is zero, which would end every connection at its first
+    /// keepalive, before the peer could answer.
+    #[must_use]
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        assert!(!timeout.is_zero(), "keepalive timeout must be non-zero");
+        self.timeout = Some(timeout);
+        self
+    }
+}
+
+/// The frame a [`Keepalive`] sends, set with [`Keepalive::message`]. None of
+/// them closes the connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeepaliveMessage {
+    /// An empty WebSocket Ping, which the peer answers with a Pong; what
+    /// [`Keepalive::every`] sends unless [`Keepalive::message`] replaces it.
+    Ping,
+    /// A text frame.
+    Text(Utf8Bytes),
+    /// A binary frame.
+    Binary(Bytes),
+}
+
+impl KeepaliveMessage {
+    /// The frame to send.
+    pub(crate) fn to_message(&self) -> Message {
+        match self {
+            Self::Ping => Message::Ping(Bytes::new()),
+            Self::Text(text) => Message::Text(text.clone()),
+            Self::Binary(payload) => Message::Binary(payload.clone()),
+        }
+    }
+}
+
+impl Default for Keepalive {
+    /// A [`KeepaliveMessage::Ping`] after [`Keepalive::DEFAULT_INTERVAL`] with
+    /// nothing heard from the peer, with no timeout.
+    fn default() -> Self {
+        Self::every(Self::DEFAULT_INTERVAL)
+    }
 }
 
 impl Default for ConnectOptions {
+    /// No extra headers, and the [`Keepalive::default`] keepalive.
     fn default() -> Self {
         Self {
             extra_headers: http::HeaderMap::new(),
-            keepalive_interval: Some(Duration::from_secs(2)),
-            custom_keepalive_message: None,
+            keepalive: Some(Keepalive::default()),
         }
     }
 }
@@ -70,10 +227,23 @@ pub struct ConnectOptionsBuilder {
 }
 
 impl ConnectOptionsBuilder {
-    /// Set the idle timeout before a keepalive is sent. `None` disables keepalives.
+    /// Set the keepalive, replacing the one set before (by default,
+    /// [`Keepalive::default`]) or an earlier [`Self::no_keepalive`].
+    ///
+    /// # Arguments
+    ///
+    /// * `keepalive` - the [`Keepalive`] to use.
     #[must_use]
-    pub fn keepalive_interval(mut self, interval: Option<Duration>) -> Self {
-        self.options.keepalive_interval = interval;
+    pub fn keepalive(mut self, keepalive: Keepalive) -> Self {
+        self.options.keepalive = Some(keepalive);
+        self
+    }
+
+    /// Send no keepalives. A silent peer is then never detected, and while
+    /// the receive buffer is full nothing keeps the connection alive.
+    #[must_use]
+    pub fn no_keepalive(mut self) -> Self {
+        self.options.keepalive = None;
         self
     }
 
@@ -96,13 +266,6 @@ impl ConnectOptionsBuilder {
         self
     }
 
-    /// Send this message as the keepalive instead of a WebSocket Ping frame.
-    #[must_use]
-    pub fn custom_keepalive_message(mut self, message: Option<Message>) -> Self {
-        self.options.custom_keepalive_message = message;
-        self
-    }
-
     /// Finish building, producing the configured [`ConnectOptions`].
     #[must_use]
     pub fn build(self) -> ConnectOptions {
@@ -118,24 +281,42 @@ mod tests {
     fn builder_default_matches_default() {
         let built = ConnectOptions::builder().build();
         let default = ConnectOptions::default();
-        assert_eq!(built.keepalive_interval, default.keepalive_interval);
-        assert_eq!(
-            built.custom_keepalive_message,
-            default.custom_keepalive_message
-        );
+        assert_eq!(built.keepalive, default.keepalive);
         assert_eq!(built.extra_headers, default.extra_headers);
+        assert_eq!(
+            built.keepalive,
+            Some(Keepalive::every(Duration::from_secs(2)))
+        );
     }
 
     #[test]
     fn builder_sets_each_field() {
+        let keepalive = Keepalive::every(Duration::from_secs(1))
+            .message(KeepaliveMessage::Text("ping".into()))
+            .timeout(Duration::from_secs(10));
         let opts = ConnectOptions::builder()
-            .keepalive_interval(None)
-            .custom_keepalive_message(Some(Message::text("ping")))
+            .keepalive(keepalive)
             .header("x-test", "v".parse().unwrap())
             .build();
-        assert_eq!(opts.keepalive_interval, None);
-        assert_eq!(opts.custom_keepalive_message, Some(Message::text("ping")));
         assert_eq!(opts.extra_headers.get("x-test").unwrap(), "v");
+        let keepalive = opts.keepalive.unwrap();
+        assert_eq!(keepalive.interval, Duration::from_secs(1));
+        assert_eq!(keepalive.message, KeepaliveMessage::Text("ping".into()));
+        assert_eq!(keepalive.timeout, Some(Duration::from_secs(10)));
+        let opts = ConnectOptions::builder().no_keepalive().build();
+        assert_eq!(opts.keepalive, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "keepalive interval must be non-zero")]
+    fn zero_interval_is_rejected() {
+        let _ = Keepalive::every(Duration::ZERO);
+    }
+
+    #[test]
+    #[should_panic(expected = "keepalive timeout must be non-zero")]
+    fn zero_timeout_is_rejected() {
+        let _ = Keepalive::every(Duration::from_secs(1)).timeout(Duration::ZERO);
     }
 
     #[test]

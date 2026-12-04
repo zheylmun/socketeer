@@ -8,5 +8,6 @@ fn reexports_resolve() {
     fn _takes_bytes(_: socketeer::Bytes) {}
     fn _takes_header_map(_: socketeer::http::HeaderMap) {}
     fn _takes_ws_error(_: socketeer::tungstenite::Error) {}
+    #[cfg(feature = "mocking")]
     fn _takes_ws_stream(_: socketeer::WebSocketStreamType) {}
 }

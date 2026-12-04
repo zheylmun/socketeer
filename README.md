@@ -7,7 +7,7 @@
 
 `socketeer` is a simplified async WebSocket client built on tokio-tungstenite. It manages the underlying connection and exposes a clean API for sending and receiving messages, with support for:
 
-- Automatic connection management with configurable keepalive
+- Automatic connection management with configurable keepalive and dead-peer detection
 - Pluggable codec for typed messages (`JsonCodec`, `MsgPackCodec`, `RawCodec`, or your own)
 - Custom HTTP headers on the WebSocket upgrade request
 - Connection lifecycle hooks for auth handshakes and subscriptions
@@ -67,7 +67,7 @@ let mut socketeer: Socketeer<MsgPackCodec<SocketMessage, SocketMessage>> =
 ### Custom headers and connection options
 
 ```rust no_run
-use socketeer::{ConnectOptions, JsonCodec, Socketeer};
+use socketeer::{ConnectOptions, JsonCodec, Keepalive, Socketeer};
 use std::time::Duration;
 
 # #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -76,7 +76,12 @@ use std::time::Duration;
 # async fn main() {
 let options = ConnectOptions::builder()
     .header("Authorization", "Bearer my-token".parse().unwrap())
-    .keepalive_interval(Some(Duration::from_secs(10)))
+    // A Ping after 10 s with nothing from the peer; end the connection with
+    // CloseReason::KeepaliveTimeout if the peer stays silent for 30 s after one
+    // (a half-open link).
+    .keepalive(
+        Keepalive::every(Duration::from_secs(10)).timeout(Duration::from_secs(30)),
+    )
     .build();
 
 let socketeer: Socketeer<JsonCodec<Msg, Msg>> =
