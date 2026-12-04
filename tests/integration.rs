@@ -2668,6 +2668,36 @@ fn slow_steady_reader() -> String {
     format!("ws://{address}")
 }
 
+/// A peer's Ping is answered with a Pong echoing its payload, as RFC 6455
+/// requires.
+#[tokio::test]
+async fn test_ping_answered_with_an_echo() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (answered, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut ws = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
+        ws.send(Message::Ping(Bytes::from_static(b"are you there")))
+            .unwrap();
+        while let Ok(frame) = ws.read() {
+            if let Message::Pong(payload) = frame {
+                answered.send(payload).unwrap();
+                break;
+            }
+        }
+    });
+    let options = ConnectOptions::builder().no_keepalive().build();
+    let _socketeer: Socketeer<RawCodec> =
+        Socketeer::connect_with(&format!("ws://{address}"), options)
+            .await
+            .unwrap();
+    let payload = tokio::task::spawn_blocking(move || answer.recv_timeout(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    assert_eq!(payload.unwrap(), Bytes::from_static(b"are you there"));
+}
+
 const UPLOAD_BYTES: usize = 8 << 20;
 
 /// Uploads one large frame to the peer at `url`, blocking the runtime for

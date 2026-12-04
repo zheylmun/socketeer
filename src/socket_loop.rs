@@ -8,7 +8,6 @@
 //! onto the rx channel. Protocol frames (ping/pong/close) are handled here and
 //! never surface to the consumer.
 
-use bytes::Bytes;
 use futures::{FutureExt, SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
 use std::future::pending;
 use std::pin::pin;
@@ -739,13 +738,13 @@ impl Reader<'_> {
         LoopState::Ended(end)
     }
 
-    /// Handle an item read from the socket: answer a Ping, deliver data, or
-    /// end the connection.
+    /// Handle an item read from the socket: deliver data, or end the
+    /// connection. tungstenite answers a Ping itself, with a Pong echoing it,
+    /// on the next read or write.
     async fn inbound(&mut self, incoming: InboundItem, sink: &mut SocketSink) -> LoopState {
         self.heard_from_peer();
         match handle_incoming(incoming, sink).await {
             Incoming::State(state) => state,
-            Incoming::Ping => self.write_watching_peer(send_pong(sink)).await,
             Incoming::Data(frame) => self.deliver(frame),
         }
     }
@@ -899,8 +898,6 @@ type InboundItem = Option<Result<Message, tungstenite::Error>>;
 enum Incoming {
     State(LoopState),
     Data(Message),
-    /// The peer pinged; a Pong is owed.
-    Ping,
 }
 
 /// A peer silent past the deadline is presumed dead.
@@ -914,7 +911,6 @@ fn deadline_passed() -> CloseReason {
 async fn handle_incoming(message: InboundItem, sink: &mut SocketSink) -> Incoming {
     match message {
         Some(Ok(message)) => match message {
-            Message::Ping(_) => Incoming::Ping,
             Message::Close(frame) => {
                 // The peer's Close ended the connection, however the reply goes.
                 #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
@@ -936,18 +932,6 @@ async fn handle_incoming(message: InboundItem, sink: &mut SocketSink) -> Incomin
             #[cfg(feature = "tracing")]
             info!("Websocket Closed, closing rx channel");
             Incoming::State(LoopState::ended(CloseReason::Peer { frame: None }))
-        }
-    }
-}
-
-async fn send_pong(sink: &mut SocketSink) -> LoopState {
-    const PONG_BYTES: Bytes = Bytes::from_static(b"pong");
-    match sink.send(Message::Pong(PONG_BYTES)).await {
-        Ok(()) => LoopState::Running,
-        Err(e) => {
-            #[cfg(feature = "tracing")]
-            error!("Error sending Pong: {:?}", e);
-            LoopState::ended(CloseReason::Socket(Arc::new(e)))
         }
     }
 }
