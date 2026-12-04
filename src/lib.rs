@@ -8,6 +8,7 @@ mod handler;
 mod mock_server;
 mod socket_loop;
 mod split;
+mod stamped;
 
 pub use bytes::Bytes;
 #[cfg(feature = "msgpack")]
@@ -39,7 +40,6 @@ use std::task::{Context, Poll};
 
 use futures::{Stream, StreamExt};
 use tokio::sync::mpsc;
-use tokio_tungstenite::connect_async;
 
 #[cfg(feature = "tracing")]
 use tracing::{debug, info, instrument};
@@ -162,7 +162,8 @@ where
 
         let request = options.build_request(&url)?;
         #[allow(unused_variables)]
-        let (socket, response) = connect_async(request).await.map_err(Error::Connect)?;
+        let (socket, response, last_heard) =
+            stamped::connect(request).await.map_err(Error::Connect)?;
         #[cfg(feature = "tracing")]
         debug!("Connection Successful, connection info: \n{:#?}", response);
 
@@ -183,7 +184,7 @@ where
         // runs still records why its connection ended.
         let channels = LoopChannels::new(Arc::clone(&end_slot), tx_rx, rx_tx);
         let socket_handle = tokio::spawn(async move {
-            socket_loop_split(channels, sink, stream, keepalive).await;
+            socket_loop_split(channels, sink, stream, keepalive, last_heard).await;
         });
         Ok(Socketeer {
             url,
@@ -324,6 +325,9 @@ where
     ///
     /// The handler's [`ConnectionHandler::on_disconnected`] is called before closing,
     /// and [`ConnectionHandler::on_connected`] is called after reconnecting.
+    /// The keepalive timeout does not bound reconnecting; see
+    /// [`Keepalive::timeout`].
+    ///
     /// # Errors
     /// - Any error [`Socketeer::connect_with_codec`] returns, for the new
     ///   connection

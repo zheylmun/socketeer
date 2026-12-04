@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
+use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::{CloseReason, Codec, Error, WebSocketStreamType};
+use crate::socket_loop::{SocketSink, SocketStream};
+use crate::{CloseReason, Codec, Error};
 
 /// Context available during the WebSocket handshake phase.
 ///
@@ -23,8 +24,8 @@ use crate::{CloseReason, Codec, Error, WebSocketStreamType};
 /// first of these, every later call returns it, and connecting fails with it
 /// even when [`ConnectionHandler::on_connected`] returns `Ok`.
 pub struct HandshakeContext<'a, C: Codec> {
-    sink: &'a mut SplitSink<WebSocketStreamType, Message>,
-    stream: &'a mut SplitStream<WebSocketStreamType>,
+    sink: &'a mut SocketSink,
+    stream: &'a mut SocketStream,
     codec: &'a C,
     /// Why the connection ended during the handshake, once it has.
     ended: Option<CloseReason>,
@@ -32,8 +33,8 @@ pub struct HandshakeContext<'a, C: Codec> {
 
 impl<'a, C: Codec> HandshakeContext<'a, C> {
     pub(crate) fn new(
-        sink: &'a mut SplitSink<WebSocketStreamType, Message>,
-        stream: &'a mut SplitStream<WebSocketStreamType>,
+        sink: &'a mut SocketSink,
+        stream: &'a mut SocketStream,
         codec: &'a C,
     ) -> Self {
         Self {

@@ -69,7 +69,7 @@ pub async fn backpressure_probe_server(
 pub const CONTROL_FRAME_DELAY: Duration = Duration::from_millis(120);
 
 /// A half-open link that never reads, sends one `frame` after
-/// [`CONTROL_FRAME_DELAY`], then goes silent like [`silent_server`].
+/// [`CONTROL_FRAME_DELAY`], then goes silent like [`never_reads`].
 ///
 /// # Errors
 /// If `frame` cannot be sent.
@@ -81,6 +81,66 @@ pub async fn control_then_silent(
     sleep(CONTROL_FRAME_DELAY).await;
     sink.send(frame).await?;
     sleep(Duration::from_secs(5)).await;
+    Ok(true)
+}
+
+/// Interval between [`chatty_server`] frames.
+pub const CHATTY_PERIOD: Duration = Duration::from_millis(150);
+/// Number of frames [`chatty_server`] sends.
+pub const CHATTY_FRAMES: u32 = 6;
+
+/// A peer that sends `"tick-0"`..`"tick-5"` one every [`CHATTY_PERIOD`] and
+/// never reads, so it never answers a Ping with a Pong.
+///
+/// # Errors
+/// - If sending a frame fails
+/// # Panics
+/// - If serializing an [`EchoControlMessage`] to JSON fails (infallible in practice)
+pub async fn chatty_server(ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
+    let (mut sink, _unread) = ws.split();
+    for i in 0..CHATTY_FRAMES {
+        sleep(CHATTY_PERIOD).await;
+        sink.send(echo_text(format!("tick-{i}"))).await?;
+    }
+    sleep(Duration::from_secs(1)).await;
+    Ok(true)
+}
+
+/// A peer that sends `"burst-0"`..`"burst-2"` on connect, then neither reads
+/// nor writes again. Holds the socket for five seconds, then drops it.
+///
+/// # Errors
+/// - If sending a burst frame fails
+/// # Panics
+/// - If serializing an [`EchoControlMessage`] to JSON fails (infallible in practice)
+pub async fn burst_then_silent_server(ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
+    let (mut sink, _unread) = ws.split();
+    for i in 0..3u32 {
+        sink.send(echo_text(format!("burst-{i}"))).await?;
+    }
+    sleep(Duration::from_secs(5)).await;
+    Ok(true)
+}
+
+/// A live peer that sends `"tick-N"` every 50 ms and reads slowly, pausing
+/// 250 ms after each frame it reads, so a client uploading large frames
+/// blocks in its socket write while the ticks pile up unread.
+///
+/// # Errors
+/// Never; the signature matches [`socketeer::get_mock_address`].
+pub async fn ticking_slow_reader(ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
+    let (mut sink, mut stream) = ws.split();
+    tokio::spawn(async move {
+        for i in 0u64.. {
+            sleep(Duration::from_millis(50)).await;
+            if sink.send(echo_text(format!("tick-{i}"))).await.is_err() {
+                return;
+            }
+        }
+    });
+    while let Some(Ok(_)) = stream.next().await {
+        sleep(Duration::from_millis(250)).await;
+    }
     Ok(true)
 }
 
@@ -134,7 +194,7 @@ pub async fn drop_on_close(mut ws: WebSocketStreamType) -> Result<bool, tungsten
 ///
 /// # Panics
 /// - If the stream is not plain TCP (the mock server's always is)
-fn into_tcp(ws: WebSocketStreamType) -> tokio::net::TcpStream {
+pub fn into_tcp(ws: WebSocketStreamType) -> tokio::net::TcpStream {
     let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = ws.into_inner() else {
         unreachable!("the mock server accepts plain TCP")
     };
@@ -179,6 +239,25 @@ pub async fn close_then_reset(mut ws: WebSocketStreamType) -> Result<bool, tungs
     sleep(Duration::from_millis(30)).await;
     reset_after_upgrade(ws).await
 }
+
+/// A peer that never reads; after [`CLOSE_WHILE_FLOODED_DELAY`], once the
+/// client's writes have blocked, it sends a Close and resets, as
+/// [`close_then_reset`] does.
+///
+/// # Errors
+/// If the Close cannot be sent.
+///
+/// # Panics
+/// - If the mock server's stream is not plain TCP (it always is)
+pub async fn close_then_reset_while_unread(
+    ws: WebSocketStreamType,
+) -> Result<bool, tungstenite::Error> {
+    sleep(CLOSE_WHILE_FLOODED_DELAY).await;
+    close_then_reset(ws).await
+}
+
+/// How long [`close_then_reset_while_unread`] waits before its Close.
+pub const CLOSE_WHILE_FLOODED_DELAY: Duration = Duration::from_millis(300);
 
 /// A peer that sends `frame-0`, `frame-1` and `frame-2` at once, then reads
 /// until the end, answering a Close.
@@ -276,4 +355,104 @@ pub async fn close_then_never_read(
     ws.send(Message::Close(None)).await?;
     sleep(Duration::from_secs(10)).await;
     Ok(true)
+}
+
+/// How often [`slow_fragments`] and [`slow_frame`] send the next piece.
+pub const SLOW_PERIOD: Duration = Duration::from_millis(50);
+
+/// How many pieces [`slow_fragments`] and [`slow_frame`] send after the first.
+pub const SLOW_PIECES: usize = 12;
+
+/// A peer that never reads, and sends one text message, `a` then
+/// [`SLOW_PIECES`] `b`s, as a first frame and a continuation frame every
+/// [`SLOW_PERIOD`].
+///
+/// # Errors
+/// If a frame cannot be sent.
+pub async fn slow_fragments(ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
+    use tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+    let (mut sink, _unread) = ws.split();
+    let first = Frame::message(b"a".to_vec(), OpCode::Data(Data::Text), false);
+    sink.send(Message::Frame(first)).await?;
+    for piece in 1..=SLOW_PIECES {
+        sleep(SLOW_PERIOD).await;
+        let next = Frame::message(
+            b"b".to_vec(),
+            OpCode::Data(Data::Continue),
+            piece == SLOW_PIECES,
+        );
+        sink.send(Message::Frame(next)).await?;
+    }
+    sleep(Duration::from_secs(2)).await;
+    Ok(true)
+}
+
+/// A peer that never reads, and sends one text frame of [`SLOW_PIECES`] `b`s
+/// a byte every [`SLOW_PERIOD`], as over a link slower than the message.
+///
+/// # Errors
+/// Never; the signature matches [`socketeer::get_mock_address`].
+///
+/// # Panics
+/// - If the mock server's stream is not plain TCP (it always is), or a write
+///   fails
+pub async fn slow_frame(ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
+    use tokio::io::AsyncWriteExt;
+    let mut tcp = into_tcp(ws);
+    let length = u8::try_from(SLOW_PIECES).expect("a short frame");
+    tcp.write_all(&[0x81, length]).await.unwrap();
+    for _ in 0..SLOW_PIECES {
+        sleep(SLOW_PERIOD).await;
+        tcp.write_all(b"b").await.unwrap();
+    }
+    sleep(Duration::from_secs(2)).await;
+    Ok(true)
+}
+
+/// When [`frame_split_across_a_stall`] writes the start of its frame, after
+/// the instant it is sent.
+pub const SPLIT_FRAME_START: Duration = Duration::from_millis(500);
+
+/// When [`frame_split_across_a_stall`] writes the rest of its frame, after
+/// the instant it is sent.
+pub const SPLIT_FRAME_REST: Duration = Duration::from_millis(1300);
+
+/// The length of [`frame_split_across_a_stall`]'s binary frame.
+pub const SPLIT_FRAME_LENGTH: usize = 100;
+
+/// A peer on its own OS thread, so it keeps writing while the client's
+/// runtime is blocked. After the handshake it is silent until it is sent an
+/// instant, then writes the header and the first 10 bytes of a
+/// [`SPLIT_FRAME_LENGTH`]-byte binary frame at [`SPLIT_FRAME_START`] after
+/// it, and the rest at [`SPLIT_FRAME_REST`] after it. Returns the peer's URL
+/// and where to send the instant.
+///
+/// # Panics
+/// - If binding, accepting, the handshake or the first write fails
+#[must_use]
+pub fn frame_split_across_a_stall() -> (String, std::sync::mpsc::Sender<std::time::Instant>) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (epoch_tx, epoch_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(tcp).unwrap();
+        let tcp = ws.get_mut();
+        let Ok(epoch) = epoch_rx.recv() else { return };
+        let wait_until = |at: std::time::Instant| {
+            std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
+        };
+        wait_until(epoch + SPLIT_FRAME_START);
+        let mut head = vec![0x82, u8::try_from(SPLIT_FRAME_LENGTH).unwrap()];
+        head.extend_from_slice(&[7; 10]);
+        tcp.write_all(&head).unwrap();
+        wait_until(epoch + SPLIT_FRAME_REST);
+        let _ = tcp.write_all(&[7; SPLIT_FRAME_LENGTH - 10]);
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    (format!("ws://{address}"), epoch_tx)
 }
