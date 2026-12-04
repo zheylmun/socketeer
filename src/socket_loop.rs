@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::{
-    net::TcpStream,
     select,
     sync::{
         mpsc,
@@ -25,14 +24,11 @@ use tokio::{
     task::coop,
     time::{Instant, sleep_until},
 };
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
-    tungstenite::{
-        self, Message, Utf8Bytes,
-        protocol::{
-            CloseFrame,
-            frame::coding::{Control, OpCode},
-        },
+use tokio_tungstenite::tungstenite::{
+    self, Message, Utf8Bytes,
+    protocol::{
+        CloseFrame,
+        frame::coding::{Control, OpCode},
     },
 };
 
@@ -50,10 +46,6 @@ pub(crate) struct TxChannelPayload {
     pub(crate) response_tx: Option<oneshot::Sender<Result<(), CloseReason>>>,
 }
 
-/// The concrete `WebSocketStream` type the mock-server handlers operate on.
-/// Re-exported so downstream code can write custom servers for
-/// [`get_mock_address`](crate::get_mock_address).
-pub type WebSocketStreamType = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(crate) type SocketSink = SplitSink<ClientSocket, Message>;
 pub(crate) type SocketStream = SplitStream<ClientSocket>;
 

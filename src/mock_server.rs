@@ -1,12 +1,11 @@
-use crate::WebSocketStreamType;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::{fmt::Debug, future::Future};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{
-    MaybeTlsStream,
+    MaybeTlsStream, WebSocketStream,
     tungstenite::{
         self, Message,
         protocol::{CloseFrame, frame::coding::CloseCode},
@@ -14,6 +13,10 @@ use tokio_tungstenite::{
 };
 #[cfg(feature = "tracing")]
 use tracing::debug;
+
+/// The socket a server passed to [`get_mock_address`] is handed, for
+/// writing custom test servers.
+pub type WebSocketStreamType = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Control messages for testing with the echo server.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, PartialOrd)]
