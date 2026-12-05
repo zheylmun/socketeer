@@ -253,8 +253,18 @@ pub trait ConnectionHandler<C: Codec>: Send + 'static {
         async { Ok(()) }
     }
 
-    /// Called when the connection is lost, before any reconnect attempt.
-    fn on_disconnected(&mut self) -> impl std::future::Future<Output = ()> + Send {
+    /// Called by [`Socketeer::reconnect`](crate::Socketeer::reconnect) once
+    /// the old connection has ended, before connecting again, with how it
+    /// ended: [`CloseReason::Local`] when the peer answered the Close
+    /// `reconnect` sent, or the reason the connection had already ended with
+    /// (the one [`Socketeer::close_reason`](crate::Socketeer::close_reason)
+    /// reports). A connection that ends without a `reconnect` does not call
+    /// it.
+    fn on_disconnected(
+        &mut self,
+        reason: CloseReason,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        let _ = reason;
         async {}
     }
 }

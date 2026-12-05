@@ -14,6 +14,8 @@
 - Transparent handling of WebSocket protocol messages (ping/pong/close)
 - Reconnection with automatic re-authentication
 
+Upgrading from 0.5? See [UPGRADING.md](https://github.com/zheylmun/socketeer/blob/main/UPGRADING.md).
+
 ## Usage
 
 ### Simple JSON messages
@@ -46,7 +48,7 @@ async fn main() {
 
 ### `MessagePack`
 
-Enable the `msgpack` feature and use [`MsgPackCodec`] in place of [`JsonCodec`]:
+Enable the `msgpack` feature and use `MsgPackCodec` in place of [`JsonCodec`]:
 
 ```rust no_run
 # #[cfg(feature = "msgpack")]

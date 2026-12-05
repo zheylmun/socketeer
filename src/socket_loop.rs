@@ -145,7 +145,7 @@ impl EndSlot {
     }
 
     /// The reason every handle reports once the connection has ended.
-    fn ended_reason(&self) -> CloseReason {
+    pub(crate) fn ended_reason(&self) -> CloseReason {
         // A reason is recorded before either channel closes (`LoopChannels`
         // records before it releases them), so a handle that saw a channel
         // close finds one; `Dropped` only keeps this total.

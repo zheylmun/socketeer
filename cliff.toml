@@ -31,6 +31,10 @@ conventional_commits = true
 filter_unconventional = true
 split_commits = false
 commit_parsers = [
+    # Its CloseReason::Closing was removed before release (SendError::Closing
+    # and SendRawError::Closing replace it), so its subject would describe
+    # nothing 0.6.0 has.
+    { sha = "cc67df0a27ccfe6d8775f64f61045acbb630dcfd", skip = true },
     { message = "^feat", group = "<!-- 0 -->Features" },
     { message = "^fix", group = "<!-- 1 -->Bug Fixes" },
     { message = "^doc", group = "<!-- 3 -->Documentation" },
