@@ -52,7 +52,7 @@ impl<C: Codec> SocketeerTx<C> {
     /// # Errors
     /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
     /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
-    ///   or, once this side began closing, at once with [`CloseReason::Local`]
+    ///   or, once this side began closing, at once with [`CloseReason::Closing`]
     pub async fn send(&self, message: C::Tx) -> Result<(), Error> {
         let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
         Ok(self.send_raw(encoded).await?)
@@ -62,7 +62,7 @@ impl<C: Codec> SocketeerTx<C> {
     /// [`Socketeer::send_raw`] does, a [`Message::Close`] included.
     /// # Errors
     /// - The connection's [`CloseReason`] once it has ended, or, once this
-    ///   side began closing, [`CloseReason::Local`] at once
+    ///   side began closing, [`CloseReason::Closing`] at once
     pub async fn send_raw(&self, message: Message) -> Result<(), CloseReason> {
         send_confirmed(&self.sender, &self.end_slot, message).await
     }
@@ -75,7 +75,7 @@ impl<C: Codec> SocketeerTx<C> {
     /// # Errors
     /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
     /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
-    ///   or, once this side began closing, at once with [`CloseReason::Local`]
+    ///   or, once this side began closing, at once with [`CloseReason::Closing`]
     pub async fn send_unconfirmed(&self, message: C::Tx) -> Result<(), Error> {
         let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
         Ok(self.send_raw_unconfirmed(encoded).await?)
@@ -86,7 +86,7 @@ impl<C: Codec> SocketeerTx<C> {
     /// queued; [`Self::close`] waits for the connection's end and reports it.
     /// # Errors
     /// - The connection's [`CloseReason`] once it has ended, or, once this
-    ///   side began closing, [`CloseReason::Local`] at once
+    ///   side began closing, [`CloseReason::Closing`] at once
     pub async fn send_raw_unconfirmed(&self, message: Message) -> Result<(), CloseReason> {
         send_unconfirmed(&self.sender, &self.end_slot, message).await
     }

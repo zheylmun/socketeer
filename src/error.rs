@@ -25,7 +25,7 @@ pub enum Error {
     #[error("WebSocket connect failed")]
     Connect(#[source] tungstenite::Error),
     /// The connection has ended, or, for a send, this side has begun closing
-    /// it (see [`CloseReason::Local`]).
+    /// it (see [`CloseReason::Closing`]).
     #[error("WebSocket closed")]
     Closed {
         /// Why the connection ended.
@@ -43,7 +43,7 @@ pub enum Error {
 /// Why a connection ended.
 ///
 /// Once a connection ends, every handle reports the same reason (a send
-/// refused before then reports [`CloseReason::Local`]; see it):
+/// refused before then reports [`CloseReason::Closing`]; see it):
 /// - each method returns it: bare from a method whose only failure is the
 ///   end, and as [`Error::Closed`] from one that also runs the codec.
 ///   Receiving first delivers the frames that arrived before the end;
@@ -62,11 +62,18 @@ pub enum CloseReason {
     /// went out, by any path (such as
     /// [`Socketeer::close`](crate::Socketeer::close) or
     /// [`SocketeerTx::close`](crate::SocketeerTx::close)), and the peer's
-    /// Close came back, completing the closing handshake. A send refused
-    /// once this side has begun closing carries it too, at once and before
-    /// the connection ends: from the moment any handle's close begins, or a
-    /// [`Message::Close`] is sent raw.
+    /// Close came back, completing the closing handshake.
     Local,
+    /// This side's close has begun and its end is not yet known: what a send
+    /// is refused with, at once, from the moment any handle's close begins,
+    /// or a [`Message::Close`] is sent raw, until the connection ends. It is
+    /// never a connection's end, so none of
+    /// [`Socketeer::close_reason`](crate::Socketeer::close_reason),
+    /// [`SocketeerTx::close_reason`](crate::SocketeerTx::close_reason) and
+    /// [`SocketeerRx::close_reason`](crate::SocketeerRx::close_reason) returns
+    /// it, and it is not graceful, since the close may still end
+    /// [`CloseReason::CloseUnanswered`].
+    Closing,
     /// A close this side began ended without the peer's answer: the reply
     /// bound (see [`CLOSE_REPLY_TIMEOUT`](crate::CLOSE_REPLY_TIMEOUT))
     /// passed, or every handle went, first, or, once this side's Close went
@@ -124,6 +131,7 @@ impl fmt::Display for CloseReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Local => f.write_str("closed by this side"),
+            Self::Closing => f.write_str("this side is closing"),
             Self::CloseUnanswered { sent: true } => {
                 f.write_str("closed by this side, unanswered by the peer")
             }

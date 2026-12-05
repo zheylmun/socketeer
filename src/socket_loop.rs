@@ -130,13 +130,13 @@ impl EndSlot {
     }
 
     /// What a send is refused with before its value is encoded: the recorded
-    /// reason once the connection has ended, or [`CloseReason::Local`] once
+    /// reason once the connection has ended, or [`CloseReason::Closing`] once
     /// this side's close has begun, as [`enqueue`] would refuse it.
     pub(crate) fn ensure_open(&self) -> Result<(), CloseReason> {
         let slot = self.lock();
         match &slot.reason {
             Some(reason) => Err(reason.clone()),
-            None if slot.closing => Err(CloseReason::Local),
+            None if slot.closing => Err(CloseReason::Closing),
             None => Ok(()),
         }
     }
@@ -276,7 +276,7 @@ pub(crate) async fn send_confirmed(
     let (tx, rx) = oneshot::channel::<Result<(), CloseReason>>();
     match enqueue(sender, end_slot, message, Some(tx)).await? {
         Enqueued::Queued => confirmed(sender, end_slot, rx).await,
-        Enqueued::CloseUnderWay => Err(CloseReason::Local),
+        Enqueued::CloseUnderWay => Err(CloseReason::Closing),
     }
 }
 
@@ -314,7 +314,7 @@ pub(crate) async fn send_unconfirmed(
 ) -> Result<(), CloseReason> {
     match enqueue(sender, end_slot, message, None).await? {
         Enqueued::Queued => Ok(()),
-        Enqueued::CloseUnderWay => Err(CloseReason::Local),
+        Enqueued::CloseUnderWay => Err(CloseReason::Closing),
     }
 }
 
@@ -330,7 +330,7 @@ enum Enqueued {
 /// A Close begins this side's close under the slot's lock, before it waits
 /// for room, so the reply bound covers the frames ahead of it and runs even
 /// if it is cancelled. From then on a send is refused with
-/// [`CloseReason::Local`], at once or once it has room, never dropped by the
+/// [`CloseReason::Closing`], at once or once it has room, never dropped by the
 /// loop, and a Close queues nothing. Room comes first for the rest, so a send
 /// cancelled while it waits has begun nothing. Once the reason is recorded,
 /// every send returns it.
@@ -350,7 +350,7 @@ async fn enqueue(
             return if close {
                 Ok(Enqueued::CloseUnderWay)
             } else {
-                Err(CloseReason::Local)
+                Err(CloseReason::Closing)
             };
         }
         if close {
@@ -367,7 +367,7 @@ async fn enqueue(
         return Err(reason.clone());
     }
     if slot.closing && !close {
-        return Err(CloseReason::Local);
+        return Err(CloseReason::Closing);
     }
     permit.send(TxChannelPayload {
         message,
@@ -1203,7 +1203,7 @@ fn take_outgoing(
         // Close under the slot's lock.
         Some(refused) => {
             if let Some(response_tx) = refused.response_tx {
-                let _ = response_tx.send(Err(CloseReason::Local));
+                let _ = response_tx.send(Err(CloseReason::Closing));
             }
         }
         None if end_slot.abandoned(*phase) => {
@@ -1549,6 +1549,7 @@ mod tests {
     fn only_a_close_by_either_side_is_graceful() {
         assert!(CloseReason::Local.is_graceful());
         assert!(CloseReason::Peer { frame: None }.is_graceful());
+        assert!(!CloseReason::Closing.is_graceful());
         assert!(!CloseReason::KeepaliveTimeout.is_graceful());
         assert!(!CloseReason::Dropped.is_graceful());
         for sent in [true, false] {

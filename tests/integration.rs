@@ -1444,7 +1444,7 @@ async fn test_send_after_close_reports_the_recorded_reason() {
 
 /// A send that fails because the connection ended returns only once its
 /// reason is recorded, so `close_reason` never says "still open" after it. (A
-/// send refused because this side is closing returns `Local` at once.) The
+/// send refused because this side is closing returns `Closing` at once.) The
 /// window is a race, so this repeats on a multi-thread runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_failed_send_returns_after_the_reason_is_recorded() {
@@ -2780,7 +2780,7 @@ async fn test_raw_close_begins_this_sides_close() {
         matches!(
             late,
             Err(Error::Closed {
-                reason: CloseReason::Local
+                reason: CloseReason::Closing
             })
         ),
         "got {late:?}"
@@ -3875,7 +3875,7 @@ async fn test_every_handle_dropped_behind_a_blocked_write_ends_at_once() {
 }
 
 /// A send after this side's close began, while the Close itself waits for
-/// room behind a blocked write, is refused at once with `Local`.
+/// room behind a blocked write, is refused at once with `Closing`.
 #[tokio::test]
 async fn test_a_send_after_a_close_began_behind_a_blocked_write_is_refused_at_once() {
     let options = ConnectOptions::builder().no_keepalive().build();
@@ -3895,7 +3895,7 @@ async fn test_a_send_after_a_close_began_behind_a_blocked_write_is_refused_at_on
     )
     .await;
     assert!(
-        matches!(sent, Ok(Err(CloseReason::Local))),
+        matches!(sent, Ok(Err(CloseReason::Closing))),
         "a send after the close began: {sent:?}"
     );
 }
@@ -4011,7 +4011,7 @@ fn thread_echo_peer() -> String {
 }
 
 /// A raw Close is an ordinary send: once this side's close has begun, it is
-/// refused at once with `Local`, as any other send is.
+/// refused at once with `Closing`, as any other send is.
 #[tokio::test]
 async fn test_a_raw_close_after_the_close_began_is_refused_at_once() {
     let server_address = get_mock_address(support::never_reads).await;
@@ -4036,7 +4036,7 @@ async fn test_a_raw_close_after_the_close_began_is_refused_at_once() {
     )
     .await;
     assert!(
-        matches!(raw_close, Ok(Err(CloseReason::Local))),
+        matches!(raw_close, Ok(Err(CloseReason::Closing))),
         "a raw Close after the close began: {raw_close:?}"
     );
     closing.abort();
@@ -4143,10 +4143,10 @@ async fn test_no_second_close_after_a_raw_frame_close() {
     );
 }
 
-/// A typed send after this side's close began is refused with `Local`
+/// A typed send after this side's close began is refused with `Closing`
 /// before its value is encoded, so even one the codec cannot encode.
 #[tokio::test]
-async fn test_a_typed_send_after_the_close_began_is_local_even_unencodable() {
+async fn test_a_typed_send_after_the_close_began_is_closing_even_unencodable() {
     let server_address = get_mock_address(support::never_reads).await;
     let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<JsonCodec<EchoControlMessage, Unencodable>> =
@@ -4168,7 +4168,7 @@ async fn test_a_typed_send_after_the_close_began_is_local_even_unencodable() {
             matches!(
                 sent,
                 Err(Error::Closed {
-                    reason: CloseReason::Local
+                    reason: CloseReason::Closing
                 })
             ),
             "send after the close began returned {sent:?}"
