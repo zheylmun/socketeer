@@ -260,7 +260,7 @@ async fn test_handler_reconnect() {
 
     struct ReconnectHandler {
         connected_count: Arc<Mutex<u32>>,
-        disconnected_count: Arc<Mutex<u32>>,
+        disconnected: Arc<Mutex<Vec<CloseReason>>>,
     }
 
     impl<C: Codec> ConnectionHandler<C> for ReconnectHandler {
@@ -273,17 +273,16 @@ async fn test_handler_reconnect() {
             Ok(())
         }
 
-        async fn on_disconnected(&mut self) {
-            let mut count = self.disconnected_count.lock().await;
-            *count += 1;
+        async fn on_reconnecting(&mut self, reason: CloseReason) {
+            self.disconnected.lock().await.push(reason);
         }
     }
 
     let connected_count = Arc::new(Mutex::new(0u32));
-    let disconnected_count = Arc::new(Mutex::new(0u32));
+    let disconnected = Arc::new(Mutex::new(Vec::new()));
     let handler = ReconnectHandler {
         connected_count: connected_count.clone(),
-        disconnected_count: disconnected_count.clone(),
+        disconnected: disconnected.clone(),
     };
 
     let server_address = get_mock_address(auth_echo_server).await;
@@ -297,7 +296,7 @@ async fn test_handler_reconnect() {
     .unwrap();
 
     assert_eq!(*connected_count.lock().await, 1);
-    assert_eq!(*disconnected_count.lock().await, 0);
+    assert!(disconnected.lock().await.is_empty());
 
     // Send a message to verify connection works
     let message = EchoControlMessage::Message("before reconnect".to_string());
@@ -305,11 +304,16 @@ async fn test_handler_reconnect() {
     let received = socketeer.next_message().await.unwrap();
     assert_eq!(message, received);
 
-    // Reconnect — handler should fire again
+    // Reconnect — handler should fire again, told that the old connection
+    // ended when the peer answered reconnect's Close.
     socketeer = socketeer.reconnect().await.unwrap();
 
     assert_eq!(*connected_count.lock().await, 2);
-    assert_eq!(*disconnected_count.lock().await, 1);
+    let seen = disconnected.lock().await.clone();
+    assert!(
+        matches!(seen.as_slice(), [CloseReason::Local { .. }]),
+        "got {seen:?}"
+    );
 
     // Verify connection still works after reconnect
     let message = EchoControlMessage::Message("after reconnect".to_string());
@@ -317,7 +321,20 @@ async fn test_handler_reconnect() {
     let received = socketeer.next_message().await.unwrap();
     assert_eq!(message, received);
 
-    socketeer.close().await.unwrap();
+    // A connection the peer already closed reports the peer's Close, before
+    // reconnecting (which fails here: the mock server stops listening once
+    // it has closed).
+    socketeer.send(EchoControlMessage::Close).await.unwrap();
+    assert!(socketeer.next_message().await.is_err());
+    assert!(socketeer.reconnect().await.is_err());
+    let seen = disconnected.lock().await.clone();
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [CloseReason::Local { .. }, CloseReason::Peer { .. }]
+        ),
+        "got {seen:?}"
+    );
 }
 
 #[cfg(feature = "msgpack")]
@@ -4818,4 +4835,40 @@ async fn test_local_carries_the_peers_answer() {
             "sent {sent:?}, got {reason:?}"
         );
     }
+}
+
+/// `reconnect`'s own Close can end without an answer: the handler is told
+/// `CloseUnanswered`, as `close` would have reported it.
+#[tokio::test]
+async fn test_on_reconnecting_hears_an_unanswered_reconnect_close() {
+    use std::sync::{Arc, Mutex};
+    struct Record(Arc<Mutex<Vec<CloseReason>>>);
+    impl<C: Codec> ConnectionHandler<C> for Record {
+        async fn on_reconnecting(&mut self, reason: CloseReason) {
+            self.0.lock().unwrap().push(reason);
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let server_address = get_mock_address(support::never_reads).await;
+    let options = ConnectOptions::builder().no_keepalive().build();
+    let socketeer = Socketeer::<EchoJson, Record>::connect_with_codec(
+        &format!("ws://{server_address}"),
+        options,
+        JsonCodec::new(),
+        Record(seen.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(socketeer.close_reason().is_none());
+    // The server never reads, so the new connection may not come up either;
+    // only the old connection's end matters here.
+    let _ = timeout(CLOSE_REPLY_TIMEOUT * 3, socketeer.reconnect()).await;
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [CloseReason::CloseUnanswered { sent: true, .. }]
+        ),
+        "got {seen:?}"
+    );
 }

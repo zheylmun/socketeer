@@ -203,8 +203,10 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
 /// Trait for handling WebSocket connection lifecycle events.
 ///
 /// Implement this trait to run custom logic during connection setup (e.g., authentication
-/// handshakes, subscriptions) and teardown. The handler is called both on initial
-/// connection and on reconnect.
+/// handshakes, subscriptions) and when reconnecting. [`Self::on_connected`] runs on
+/// the initial connection and on every reconnect; [`Self::on_reconnecting`] runs
+/// first, once [`Socketeer::reconnect`](crate::Socketeer::reconnect) has closed the
+/// old connection.
 ///
 /// The trait is generic over the connection's [`Codec`] so that
 /// [`Self::on_connected`] sees a [`HandshakeContext`] specialized to that codec.
@@ -253,8 +255,25 @@ pub trait ConnectionHandler<C: Codec>: Send + 'static {
         async { Ok(()) }
     }
 
-    /// Called when the connection is lost, before any reconnect attempt.
-    fn on_disconnected(&mut self) -> impl std::future::Future<Output = ()> + Send {
+    /// Called by [`Socketeer::reconnect`](crate::Socketeer::reconnect) once
+    /// the old connection has ended, before connecting again. A connection
+    /// that ends without a `reconnect` does not call it.
+    ///
+    /// # Arguments
+    ///
+    /// * `reason` - How the old connection ended; any [`CloseReason`]. On a
+    ///   connection still open when `reconnect` was called, it is how the
+    ///   Close `reconnect` sent ended, as for
+    ///   [`Socketeer::close`](crate::Socketeer::close) (the reason
+    ///   [`Socketeer::close_reason`](crate::Socketeer::close_reason) would
+    ///   then hold): for example [`CloseReason::Local`] when the peer
+    ///   answered, or [`CloseReason::CloseUnanswered`] when it did not. On
+    ///   one already ended, it is the reason it ended with.
+    fn on_reconnecting(
+        &mut self,
+        reason: CloseReason,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        let _ = reason;
         async {}
     }
 }

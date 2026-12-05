@@ -1,4 +1,16 @@
 #![doc = include_str!("../README.md")]
+// The README names `MsgPackCodec`, which exists only with `msgpack`; link it
+// to this version's docs.rs page without the feature.
+#![doc = ""]
+#![cfg_attr(feature = "msgpack", doc = "[`MsgPackCodec`]: crate::MsgPackCodec")]
+#![cfg_attr(
+    not(feature = "msgpack"),
+    doc = concat!(
+        "[`MsgPackCodec`]: https://docs.rs/socketeer/",
+        env!("CARGO_PKG_VERSION"),
+        "/socketeer/struct.MsgPackCodec.html"
+    )
+)]
 #![deny(missing_docs)]
 mod codec;
 mod config;
@@ -78,6 +90,16 @@ pub const CLOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   transient consumer slowdowns so backpressure (which holds one frame and
 ///   relies on keepalives to stay alive) engages only under sustained overload;
 ///   tune it for your feed's burstiness.
+///
+#[cfg_attr(feature = "msgpack", doc = "[`MsgPackCodec`]: crate::MsgPackCodec")]
+#[cfg_attr(
+    not(feature = "msgpack"),
+    doc = concat!(
+        "[`MsgPackCodec`]: https://docs.rs/socketeer/",
+        env!("CARGO_PKG_VERSION"),
+        "/socketeer/struct.MsgPackCodec.html"
+    )
+)]
 pub struct Socketeer<C: Codec, Handler = NoopHandler, const CHANNEL_SIZE: usize = 256>
 where
     Handler: ConnectionHandler<C>,
@@ -349,11 +371,11 @@ where
     /// but will not return an error if the connection is already closed,
     /// as its intended use is to re-establish a failed connection.
     ///
-    /// The handler's [`ConnectionHandler::on_disconnected`] is called before closing,
-    /// and [`ConnectionHandler::on_connected`] is called after reconnecting.
     /// The old connection is closed as [`Self::close`] closes it, and let go
     /// of before connecting again; inbound frames not yet read are
-    /// discarded.
+    /// discarded. The handler's [`ConnectionHandler::on_reconnecting`] is
+    /// then called with how it ended, and [`ConnectionHandler::on_connected`]
+    /// after reconnecting.
     /// The keepalive timeout does not bound reconnecting; see
     /// [`Keepalive::timeout`].
     ///
@@ -367,7 +389,6 @@ where
         let mut handler = self.handler;
         #[cfg(feature = "tracing")]
         info!("Reconnecting");
-        handler.on_disconnected().await;
         // Close the old connection and let go of it, but don't fail if it
         // has already ended.
         match shut_down(
@@ -386,6 +407,7 @@ where
                 debug!("Socket loop already stopped during reconnect: {}", e);
             }
         }
+        handler.on_reconnecting(self.end_slot.ended_reason()).await;
         Self::connect_with_codec(&url, options, codec, handler).await
     }
 
