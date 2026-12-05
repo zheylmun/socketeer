@@ -1,11 +1,15 @@
 #![doc = include_str!("../README.md")]
 // The README names `MsgPackCodec`, which exists only with `msgpack`; link it
-// to docs.rs without the feature.
+// to this version's docs.rs page without the feature.
 #![doc = ""]
 #![cfg_attr(feature = "msgpack", doc = "[`MsgPackCodec`]: crate::MsgPackCodec")]
 #![cfg_attr(
     not(feature = "msgpack"),
-    doc = "[`MsgPackCodec`]: https://docs.rs/socketeer/latest/socketeer/struct.MsgPackCodec.html"
+    doc = concat!(
+        "[`MsgPackCodec`]: https://docs.rs/socketeer/",
+        env!("CARGO_PKG_VERSION"),
+        "/socketeer/struct.MsgPackCodec.html"
+    )
 )]
 #![deny(missing_docs)]
 mod codec;
@@ -90,7 +94,11 @@ pub const CLOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg_attr(feature = "msgpack", doc = "[`MsgPackCodec`]: crate::MsgPackCodec")]
 #[cfg_attr(
     not(feature = "msgpack"),
-    doc = "[`MsgPackCodec`]: https://docs.rs/socketeer/latest/socketeer/struct.MsgPackCodec.html"
+    doc = concat!(
+        "[`MsgPackCodec`]: https://docs.rs/socketeer/",
+        env!("CARGO_PKG_VERSION"),
+        "/socketeer/struct.MsgPackCodec.html"
+    )
 )]
 pub struct Socketeer<C: Codec, Handler = NoopHandler, const CHANNEL_SIZE: usize = 256>
 where

@@ -14,7 +14,7 @@
 - Transparent handling of WebSocket protocol messages (ping/pong/close)
 - Reconnection with automatic re-authentication
 
-Upgrading from 0.5? See [UPGRADING.md](https://github.com/zheylmun/socketeer/blob/main/UPGRADING.md).
+Upgrading from 0.5? See [UPGRADING.md](https://github.com/zheylmun/socketeer/blob/v0.6.0/UPGRADING.md).
 
 ## Usage
 
