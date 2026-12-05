@@ -13,8 +13,8 @@ use futures::{FutureExt, SinkExt, StreamExt};
 use socketeer::{
     CLOSE_REPLY_TIMEOUT, CloseReason, Codec, ConnectOptions, ConnectionHandler, DataMessage,
     DecodeError, EchoControlMessage, EncodeError, Error, HandshakeContext, JsonCodec, Keepalive,
-    KeepaliveMessage, NoopHandler, RawCodec, RecvError, SendError, Socketeer, auth_echo_server,
-    echo_server, get_mock_address,
+    KeepaliveMessage, NoopHandler, RawCodec, RecvError, SendError, SendRawError, Socketeer,
+    auth_echo_server, echo_server, get_mock_address,
 };
 
 mod support;
@@ -1472,6 +1472,16 @@ async fn test_keepalive_timeout_close_returns_when_the_close_goes_unanswered() {
     assert_unanswered(closed, true);
 }
 
+/// The end a raw send reports; a refusal because this side is closing is not
+/// an end, and fails the test.
+#[track_caller]
+fn send_ended(error: SendRawError) -> CloseReason {
+    match error {
+        SendRawError::Closed { reason } => reason,
+        SendRawError::Closing => panic!("send refused as closing, not ended"),
+    }
+}
+
 /// Asserts a close ended without the peer's answer, its Close sent or not as
 /// `sent` says.
 #[track_caller]
@@ -1556,7 +1566,12 @@ async fn test_send_after_close_reports_the_recorded_reason() {
         .await
         .expect("send hung");
     assert!(
-        matches!(sent, Err(CloseReason::CloseUnanswered { sent: true, .. })),
+        matches!(
+            sent,
+            Err(SendRawError::Closed {
+                reason: CloseReason::CloseUnanswered { sent: true, .. }
+            })
+        ),
         "send returned {sent:?}, recorded {:?}",
         tx.close_reason()
     );
@@ -2302,7 +2317,7 @@ fn flood(tx: socketeer::SocketeerTx<EchoJson>) -> tokio::task::JoinHandle<CloseR
     tokio::spawn(async move {
         loop {
             if let Err(error) = tx.send_raw_unconfirmed(frame.clone()).await {
-                return error;
+                return send_ended(error);
             }
         }
     })
@@ -2768,7 +2783,7 @@ async fn test_send_after_close_refused_with_the_final_reason() {
     let (tx, mut rx) = socketeer.split();
     assert_unanswered(tx.close().await, true);
     let refused = tx.send_raw(Message::text("after close")).await;
-    assert_unanswered(refused, true);
+    assert_unanswered(refused.map_err(send_ended), true);
     while let Ok(Ok(_)) = timeout(Duration::from_secs(3), rx.next_raw_message()).await {}
     assert_unanswered(rx.close_reason().map_or(Ok(()), Err), true);
 }
@@ -2914,15 +2929,7 @@ async fn test_raw_close_begins_this_sides_close() {
     let late = tx
         .send_unconfirmed(EchoControlMessage::Message("late".into()))
         .await;
-    assert!(
-        matches!(
-            late,
-            Err(SendError::Closed {
-                reason: CloseReason::Closing
-            })
-        ),
-        "got {late:?}"
-    );
+    assert!(matches!(late, Err(SendError::Closing)), "got {late:?}");
     assert!(rx.close_reason().is_none(), "the peer has not answered yet");
     let closed = timeout(CLOSE_REPLY_TIMEOUT * 2, tx.close())
         .await
@@ -3219,7 +3226,15 @@ async fn test_send_raw_after_a_failure_with_a_held_frame_returns() {
     )
     .await
     .expect("send_raw hung after the connection ended");
-    assert!(matches!(sent, Err(CloseReason::Socket(_))), "got {sent:?}");
+    assert!(
+        matches!(
+            sent,
+            Err(SendRawError::Closed {
+                reason: CloseReason::Socket(_)
+            })
+        ),
+        "got {sent:?}"
+    );
 }
 
 /// A fire-and-forget send after that end is an error, not a silent `Ok`.
@@ -3366,7 +3381,13 @@ fn test_a_send_in_flight_at_runtime_shutdown_reports_the_recorded_reason() {
             "recorded {recorded:?}"
         );
         assert!(
-            seen.is_some() && matches!(sent, Err(CloseReason::Dropped)),
+            seen.is_some()
+                && matches!(
+                    sent,
+                    Err(SendRawError::Closed {
+                        reason: CloseReason::Dropped
+                    })
+                ),
             "attempt {attempt}: the send returned {sent:?} while close_reason() was {seen:?}; \
              the recorded reason is {recorded:?}"
         );
@@ -4035,7 +4056,7 @@ async fn test_a_send_after_a_close_began_behind_a_blocked_write_is_refused_at_on
     )
     .await;
     assert!(
-        matches!(sent, Ok(Err(CloseReason::Closing))),
+        matches!(sent, Ok(Err(SendRawError::Closing))),
         "a send after the close began: {sent:?}"
     );
 }
@@ -4178,7 +4199,7 @@ async fn test_a_raw_close_after_the_close_began_is_refused_at_once() {
     )
     .await;
     assert!(
-        matches!(raw_close, Ok(Err(CloseReason::Closing))),
+        matches!(raw_close, Ok(Err(SendRawError::Closing))),
         "a raw Close after the close began: {raw_close:?}"
     );
     closing.abort();
@@ -4307,12 +4328,7 @@ async fn test_a_typed_send_after_the_close_began_is_closing_even_unencodable() {
     ];
     for sent in sends {
         assert!(
-            matches!(
-                sent,
-                Err(SendError::Closed {
-                    reason: CloseReason::Closing
-                })
-            ),
+            matches!(sent, Err(SendError::Closing)),
             "send after the close began returned {sent:?}"
         );
     }

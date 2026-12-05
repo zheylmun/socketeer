@@ -15,7 +15,7 @@ pub use bytes::Bytes;
 pub use codec::MsgPackCodec;
 pub use codec::{Codec, DataMessage, DecodeError, EncodeError, JsonCodec, RawCodec};
 pub use config::{ConnectOptions, ConnectOptionsBuilder, Keepalive, KeepaliveMessage};
-pub use error::{CloseReason, Error, RecvError, SendError};
+pub use error::{CloseReason, Error, RecvError, SendError, SendRawError};
 pub use handler::{ConnectionHandler, HandshakeContext, NoopHandler};
 #[cfg(all(feature = "mocking", feature = "msgpack"))]
 pub use mock_server::msgpack_echo_server;
@@ -304,8 +304,8 @@ where
     /// # Errors
     ///
     /// - [`SendError::Encode`] with the [`EncodeError`] [`Codec::encode`] returns, if the value does not encode while the connection is open
-    /// - [`SendError::Closed`] once the connection has ended, with its [`CloseReason`],
-    ///   or, once this side began closing, at once with [`CloseReason::Closing`]
+    /// - [`SendError::Closed`] once the connection has ended, with its [`CloseReason`]
+    /// - [`SendError::Closing`] at once, once this side began closing
     #[cfg_attr(feature = "tracing", instrument(skip(self, message)))]
     pub async fn send(&self, message: C::Tx) -> Result<(), SendError> {
         let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
@@ -337,10 +337,11 @@ where
     ///
     /// # Errors
     ///
-    /// - The connection's [`CloseReason`] once it has ended, or, once this
-    ///   side began closing (a [`Message::Close`] sent here begins it),
-    ///   [`CloseReason::Closing`] at once
-    pub async fn send_raw(&self, message: Message) -> Result<(), CloseReason> {
+    /// - [`SendRawError::Closed`] once the connection has ended, with its
+    ///   [`CloseReason`]
+    /// - [`SendRawError::Closing`] at once, once this side began closing (a
+    ///   [`Message::Close`] sent here begins it)
+    pub async fn send_raw(&self, message: Message) -> Result<(), SendRawError> {
         send_confirmed(&self.sender, &self.end_slot, message).await
     }
 
