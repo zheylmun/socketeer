@@ -33,6 +33,10 @@ A keepalive can now also end a connection that has gone silent:
 `Keepalive::every(d).timeout(t)` ends it with `CloseReason::KeepaliveTimeout`
 when nothing is heard from the peer for `t`.
 
+`Keepalive::every` panics on a zero interval, which 0.5's
+`keepalive_interval(Some(Duration::ZERO))` accepted and used to send
+keepalives back to back; pass a non-zero interval.
+
 ### Errors
 
 `Error` is now what connecting and the handshake return, and what the other
@@ -44,7 +48,7 @@ errors convert into with `?`. Each call returns an error of its own:
 | `next_message`, `HandshakeContext::recv`, `recv_text`, the `Stream` items | `Error` | `RecvError` (`Closed`, `Decode`) |
 | `send_raw`, `send_raw_unconfirmed` | `Error` | `SendRawError` (`Closed`, `Closing`) |
 | `next_raw_message`, `HandshakeContext::recv_raw`, `HandshakeContext::send_text`/`send_binary` (now `send_raw`) | `Error` | `CloseReason` |
-| `close`, `close_with` | `Error` | `CloseReason` |
+| `close` (`close_connection` on `Socketeer`) | `Error` | `CloseReason`; `close_with` is new and returns the same |
 
 `Error`'s variants changed:
 
@@ -124,10 +128,11 @@ peer's Close as `Err(CloseReason::Peer { .. })`.
 ### Behaviour
 
 - `close` waits for the peer's answer within a bound: the keepalive timeout
-  when there is one, otherwise at least `CLOSE_REPLY_TIMEOUT` (5 s). It
-  returns `Err(CloseReason::CloseUnanswered { .. })` where 0.5 returned `Ok`
-  for a close the peer never answered, and it no longer waits forever
-  without keepalives.
+  when there is one, otherwise at least `CLOSE_REPLY_TIMEOUT` (5 s). A close
+  the peer never answers returns `Err(CloseReason::CloseUnanswered { .. })`.
+  In 0.5 it failed with `Error::WebsocketError(Protocol(SendAfterClosing))`
+  when the next keepalive was due, and without keepalives it waited
+  forever.
 - Once any handle has begun closing, every send is refused with `Closing`
   instead of reaching the socket.
 - Every `SocketeerTx::close` returns when the connection ends, whichever
