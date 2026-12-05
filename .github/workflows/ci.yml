@@ -24,6 +24,17 @@ jobs:
       - name: "Run Example"
         run: cargo run --example echo_chat --all-features
 
+  # The single "Run Tests" check branch protection requires, passing only
+  # when every platform in the matrix passed.
+  tests:
+    name: Run Tests
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: test "${{ needs.test.result }}" = success
+
   # Check formatting with rustfmt
   formatting:
     name: Check Formatting
