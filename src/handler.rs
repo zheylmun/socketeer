@@ -2,7 +2,7 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::socket_loop::{EndBounds, SocketSink, SocketStream, answer_close};
+use crate::socket_loop::{EndBounds, Item, SocketSink, SocketStream, answer_close, encode_open};
 use crate::{CloseReason, Codec, Error};
 
 /// Context available during the WebSocket handshake phase.
@@ -56,10 +56,10 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
         self.ended.clone().map_or(Ok(()), Err)
     }
 
-    /// Record why the connection ended, and return it.
+    /// Record why the connection ended, unless an end is already recorded,
+    /// and return the recorded end.
     fn end(&mut self, reason: CloseReason) -> CloseReason {
-        self.ended = Some(reason.clone());
-        reason
+        self.ended.get_or_insert(reason).clone()
     }
 
     /// Encode and send a value using the connection's [`Codec`].
@@ -68,8 +68,7 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
     ///   ended (see [`HandshakeContext`]), and on every call after that
     /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
     pub async fn send(&mut self, value: &C::Tx) -> Result<(), Error> {
-        self.check_ended()?;
-        let message = self.codec.encode(value)?;
+        let message = encode_open(self.check_ended(), self.codec, value)?;
         Ok(self.send_frame(message).await?)
     }
 
@@ -82,7 +81,7 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
             return Err(self.end(self.bounds.socket_failed(error)));
         }
         if close {
-            self.ended = Some(CloseReason::Local);
+            self.end(CloseReason::Local);
         }
         Ok(())
     }
@@ -147,25 +146,23 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
     pub async fn recv_raw(&mut self) -> Result<Message, CloseReason> {
         loop {
             self.check_ended()?;
-            let message = match self.stream.next().await {
-                Some(Ok(message)) => message,
-                Some(Err(error)) => return Err(self.end(self.bounds.socket_failed(error))),
-                None => return Err(self.end(CloseReason::Peer { frame: None })),
-            };
-            match message {
-                Message::Ping(_) | Message::Pong(_) => {}
-                Message::Close(frame) => {
+            match Item::of(self.stream.next().await) {
+                Item::Data(message) => return Ok(message),
+                Item::Control => {}
+                Item::End(ending) => {
+                    let answer = ending.is_close();
                     // Recorded before the reply, so a caller that stops
                     // waiting on the reply still finds the end.
-                    let reason = self.end(CloseReason::Peer { frame });
+                    let reason = self.end(ending.reason(self.bounds));
                     // Answer it, as the socket loop does, so the peer sees a
                     // closing handshake rather than a dropped connection,
                     // within the bound, so a peer that stops reading cannot
                     // hold the handshake.
-                    answer_close(self.sink, self.bounds.reply_by()).await;
+                    if answer {
+                        answer_close(self.sink, self.bounds.reply_by()).await;
+                    }
                     return Err(reason);
                 }
-                other => return Ok(other),
             }
         }
     }

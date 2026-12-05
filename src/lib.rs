@@ -27,8 +27,8 @@ pub use split::{ReuniteError, SocketeerRx, SocketeerTx};
 pub use tokio_tungstenite::tungstenite::{self, Message, http};
 
 use socket_loop::{
-    EndBounds, EndSlot, Inbound, LoopChannels, TxChannelPayload, poll_recv_raw, recv_raw,
-    send_close, send_confirmed, socket_loop_split,
+    EndBounds, EndSlot, Inbound, LoopChannels, TxChannelPayload, encode_open, poll_recv_raw,
+    recv_raw, send_close, send_confirmed, socket_loop_split,
 };
 
 use std::pin::Pin;
@@ -296,8 +296,7 @@ where
     ///   or, once this side began closing, at once with [`CloseReason::Local`]
     #[cfg_attr(feature = "tracing", instrument(skip(self, message)))]
     pub async fn send(&self, message: C::Tx) -> Result<(), Error> {
-        self.end_slot.ensure_open()?;
-        let encoded = self.codec.encode(&message)?;
+        let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
         Ok(self.send_raw(encoded).await?)
     }
 

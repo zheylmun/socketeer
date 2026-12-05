@@ -37,7 +37,7 @@ use tokio_tungstenite::tungstenite::{
 use tracing::{error, instrument, trace};
 
 use crate::stamped::{ClientSocket, LastHeard, kernel_bound};
-use crate::{CLOSE_REPLY_TIMEOUT, CloseReason, Error, Keepalive, KeepaliveMessage};
+use crate::{CLOSE_REPLY_TIMEOUT, CloseReason, Codec, Error, Keepalive, KeepaliveMessage};
 
 /// A frame to send, paired with a one-shot the loop uses to report the result
 /// of the underlying `sink.send`. `None` for fire-and-forget sends.
@@ -148,6 +148,18 @@ impl EndSlot {
         // close finds one; `Dropped` only keeps this total.
         self.reason().unwrap_or(CloseReason::Dropped)
     }
+}
+
+/// Encode `value` for a typed send, once `open` says the connection has not
+/// ended, so a send reports the end before its value is encoded. The one
+/// check-then-encode step the typed sends share.
+pub(crate) fn encode_open<C: Codec>(
+    open: Result<(), CloseReason>,
+    codec: &C,
+    value: &C::Tx,
+) -> Result<Message, Error> {
+    open?;
+    codec.encode(value)
 }
 
 /// How far this side's close has gone, as the loop sees it.

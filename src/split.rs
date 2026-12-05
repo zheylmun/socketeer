@@ -16,8 +16,8 @@ use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
 use crate::socket_loop::{
-    EndSlot, Inbound, TxChannelPayload, poll_recv_raw, recv_raw, send_close, send_confirmed,
-    send_unconfirmed,
+    EndSlot, Inbound, TxChannelPayload, encode_open, poll_recv_raw, recv_raw, send_close,
+    send_confirmed, send_unconfirmed,
 };
 use crate::{CloseReason, Codec, ConnectOptions, ConnectionHandler, Error, NoopHandler, Socketeer};
 
@@ -54,8 +54,7 @@ impl<C: Codec> SocketeerTx<C> {
     /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
     ///   or, once this side began closing, at once with [`CloseReason::Local`]
     pub async fn send(&self, message: C::Tx) -> Result<(), Error> {
-        self.end_slot.ensure_open()?;
-        let encoded = self.codec.encode(&message)?;
+        let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
         Ok(self.send_raw(encoded).await?)
     }
 
@@ -78,8 +77,7 @@ impl<C: Codec> SocketeerTx<C> {
     /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
     ///   or, once this side began closing, at once with [`CloseReason::Local`]
     pub async fn send_unconfirmed(&self, message: C::Tx) -> Result<(), Error> {
-        self.end_slot.ensure_open()?;
-        let encoded = self.codec.encode(&message)?;
+        let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
         Ok(self.send_raw_unconfirmed(encoded).await?)
     }
 
