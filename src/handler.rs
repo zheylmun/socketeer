@@ -261,11 +261,12 @@ pub trait ConnectionHandler<C: Codec>: Send + 'static {
     ///
     /// * `reason` - How the old connection ended; any [`CloseReason`]. On a
     ///   connection still open when `reconnect` was called, it is how the
-    ///   Close `reconnect` sent ended, as
-    ///   [`Socketeer::close`](crate::Socketeer::close) would report it: for
-    ///   example [`CloseReason::Local`] when the peer answered, or
-    ///   [`CloseReason::CloseUnanswered`] when it did not. On one already
-    ///   ended, it is the reason it ended with.
+    ///   Close `reconnect` sent ended, as for
+    ///   [`Socketeer::close`](crate::Socketeer::close) (the reason
+    ///   [`Socketeer::close_reason`](crate::Socketeer::close_reason) would
+    ///   then hold): for example [`CloseReason::Local`] when the peer
+    ///   answered, or [`CloseReason::CloseUnanswered`] when it did not. On
+    ///   one already ended, it is the reason it ended with.
     fn on_disconnected(
         &mut self,
         reason: CloseReason,
