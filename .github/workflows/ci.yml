@@ -5,9 +5,15 @@ on:
 
 jobs:
   test:
-    name: Run Tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
+    name: Run Tests (${{ matrix.os }})
+    # Both sides of the keepalive's platform split: the kernel bound on
+    # Linux, and a blocked write holding the deadline elsewhere.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - name: "Checkout"
         uses: actions/checkout@v6
