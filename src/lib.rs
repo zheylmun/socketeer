@@ -337,6 +337,9 @@ where
     ///
     /// The handler's [`ConnectionHandler::on_disconnected`] is called before closing,
     /// and [`ConnectionHandler::on_connected`] is called after reconnecting.
+    /// The old connection is closed as [`Self::close`] closes it, and let go
+    /// of before connecting again; inbound frames not yet read are
+    /// discarded.
     /// The keepalive timeout does not bound reconnecting; see
     /// [`Keepalive::timeout`].
     ///
@@ -351,8 +354,16 @@ where
         #[cfg(feature = "tracing")]
         info!("Reconnecting");
         handler.on_disconnected().await;
-        // Attempt graceful close, but don't fail if already closed
-        match send_close(&self.sender, &self.end_slot).await {
+        // Close the old connection and let go of it, but don't fail if it
+        // has already ended.
+        match shut_down(
+            &self.sender,
+            &self.end_slot,
+            self.receiver,
+            self.socket_handle,
+        )
+        .await
+        {
             Ok(()) => (),
             #[allow(unused_variables)]
             Err(e) => {
@@ -379,23 +390,39 @@ where
     ///   reason is not [`is_graceful`](CloseReason::is_graceful)). A close
     ///   the peer made first, or never answers, succeeds.
     #[cfg_attr(feature = "tracing", instrument(skip(self)))]
-    pub async fn close(mut self) -> Result<(), CloseReason> {
+    pub async fn close(self) -> Result<(), CloseReason> {
         #[cfg(feature = "tracing")]
         debug!("Closing Connection");
-        // This handle reads no more, so frames still arriving must hold back
-        // neither the Close nor, once it is out, the peer's reply.
-        let closed = tokio::select! {
-            closed = send_close(&self.sender, &self.end_slot) => closed,
-            () = self.receiver.discard() => unreachable!("discarding never ends"),
-        };
-        drop(self.receiver);
-        // Once this side's Close is out the connection ends Local, so the
-        // send's result is the close's; wait for the loop to let go first. A
-        // loop its runtime cancelled has already made the send fail with
-        // Dropped, so its join error adds nothing.
-        let _ = self.socket_handle.await;
-        closed
+        shut_down(
+            &self.sender,
+            &self.end_slot,
+            self.receiver,
+            self.socket_handle,
+        )
+        .await
     }
+}
+
+/// Close the connection from a handle that reads no more, and wait for its
+/// loop to let go of the socket. Frames still arriving are discarded, so they
+/// hold back neither the Close nor, once it is out, the peer's reply.
+async fn shut_down(
+    sender: &mpsc::Sender<TxChannelPayload>,
+    end_slot: &EndSlot,
+    mut receiver: Inbound,
+    socket_handle: tokio::task::JoinHandle<()>,
+) -> Result<(), CloseReason> {
+    let closed = tokio::select! {
+        closed = send_close(sender, end_slot) => closed,
+        () = receiver.discard() => unreachable!("discarding never ends"),
+    };
+    drop(receiver);
+    // Once this side's Close is out the connection ends Local, so the send's
+    // result is the close's; wait for the loop to let go first. A loop its
+    // runtime cancelled has already made the send fail with Dropped, so its
+    // join error adds nothing.
+    let _ = socket_handle.await;
+    closed
 }
 
 impl<C, Handler, const CHANNEL_SIZE: usize> Socketeer<C, Handler, CHANNEL_SIZE>

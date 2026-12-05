@@ -3624,6 +3624,65 @@ async fn test_split_close_delivers_a_frame_sent_before_the_reply() {
     }
 }
 
+/// A peer that sends three frames at once, answers the Close, then waits
+/// for the client to let go of the socket before it takes the next
+/// connection.
+async fn burst_then_answer(
+    mut ws: socketeer::WebSocketStreamType,
+) -> Result<bool, tokio_tungstenite::tungstenite::Error> {
+    use tokio::io::AsyncReadExt;
+    for _ in 0..3 {
+        ws.send(Message::text("burst")).await?;
+    }
+    while let Some(Ok(message)) = ws.next().await {
+        if let Message::Close(_) = message {
+            break;
+        }
+    }
+    // Send the reply tungstenite queued for the Close.
+    let _ = ws.flush().await;
+    let mut tcp = support::into_tcp(ws);
+    let mut buffer = [0u8; 1024];
+    while let Ok(1..) = tcp.read(&mut buffer).await {}
+    Ok(false)
+}
+
+/// `reconnect` lets go of the old connection before it connects again: its
+/// receiver is dropped, so a full receive buffer cannot keep the old loop
+/// from reading the peer's reply, and the old loop has ended when it
+/// returns. The mock server takes one connection at a time, so an old loop
+/// still waiting would hold the new upgrade back until `CLOSE_REPLY_TIMEOUT`.
+#[tokio::test]
+async fn test_reconnect_lets_go_of_a_full_receive_buffer() {
+    let server_address = get_mock_address(burst_then_answer).await;
+    let options = ConnectOptions::builder().no_keepalive().build();
+    let socketeer: Socketeer<RawCodec, NoopHandler, 1> = Socketeer::connect_with_codec(
+        &format!("ws://{server_address}"),
+        options,
+        RawCodec,
+        NoopHandler,
+    )
+    .await
+    .unwrap();
+    // Let the burst fill the one-frame buffer and the held frame.
+    sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    let mut socketeer = timeout(CLOSE_REPLY_TIMEOUT, socketeer.reconnect())
+        .await
+        .expect("reconnect waited out the old loop's reply bound")
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "reconnect took {elapsed:?}"
+    );
+    let first = socketeer.next_raw_message().await;
+    assert!(
+        matches!(&first, Ok(Message::Text(t)) if t.as_str() == "burst"),
+        "got {first:?}"
+    );
+}
+
 /// The handshake answers the peer's Close within the connection's reply
 /// bound (here the keepalive timeout), as the loop does.
 #[tokio::test]
