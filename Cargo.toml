@@ -37,7 +37,7 @@ url = "2"
 
 [[example]]
 name = "echo_chat"
-required-features = ["mocking"]
+required-features = ["mocking", "tracing"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # TCP_USER_TIMEOUT, which bounds unacknowledged writes.

@@ -16,7 +16,7 @@ async fn main() {
     // Next, we create a Socketeer instance that connects to the mock server.
     // The codec parameter declares both the wire format and the message types.
     let mut socketeer: Socketeer<JsonCodec<EchoControlMessage, EchoControlMessage>> =
-        Socketeer::connect(&format!("ws://{server_address}",))
+        Socketeer::connect(&format!("ws://{server_address}"))
             .await
             .unwrap();
     // Send a message to the echo server
