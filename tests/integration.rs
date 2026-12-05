@@ -273,7 +273,7 @@ async fn test_handler_reconnect() {
             Ok(())
         }
 
-        async fn on_disconnected(&mut self, reason: CloseReason) {
+        async fn on_reconnecting(&mut self, reason: CloseReason) {
             self.disconnected.lock().await.push(reason);
         }
     }
@@ -4840,11 +4840,11 @@ async fn test_local_carries_the_peers_answer() {
 /// `reconnect`'s own Close can end without an answer: the handler is told
 /// `CloseUnanswered`, as `close` would have reported it.
 #[tokio::test]
-async fn test_on_disconnected_hears_an_unanswered_reconnect_close() {
+async fn test_on_reconnecting_hears_an_unanswered_reconnect_close() {
     use std::sync::{Arc, Mutex};
     struct Record(Arc<Mutex<Vec<CloseReason>>>);
     impl<C: Codec> ConnectionHandler<C> for Record {
-        async fn on_disconnected(&mut self, reason: CloseReason) {
+        async fn on_reconnecting(&mut self, reason: CloseReason) {
             self.0.lock().unwrap().push(reason);
         }
     }

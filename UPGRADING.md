@@ -27,6 +27,7 @@ arms; the compiler finds every site.
 | `.custom_keepalive_message(Some(Message::Text(t)))` | `.keepalive(Keepalive::every(d).message(DataMessage::text(t).into()))` |
 | `ctx.send_text(text)` | `ctx.send_raw(Message::text(text))` |
 | `ctx.send_binary(bytes)` | `ctx.send_raw(Message::binary(bytes))` |
+| `ConnectionHandler::on_disconnected(&mut self)` | `ConnectionHandler::on_reconnecting(&mut self, reason: CloseReason)` |
 
 A keepalive can now also end a connection that has gone silent:
 `Keepalive::every(d).timeout(t)` ends it with `CloseReason::KeepaliveTimeout`
@@ -104,20 +105,20 @@ send through `send` goes through `send_raw` instead.
 
 ### Connection handlers
 
-`ConnectionHandler::on_disconnected` takes the old connection's
-`CloseReason`:
+`ConnectionHandler::on_disconnected` is now `on_reconnecting`, and takes
+the old connection's `CloseReason`:
 
 ```rust
 // 0.5
 async fn on_disconnected(&mut self) { /* ... */ }
 
 // 0.6
-async fn on_disconnected(&mut self, reason: CloseReason) { /* ... */ }
+async fn on_reconnecting(&mut self, reason: CloseReason) { /* ... */ }
 ```
 
-It now runs once `reconnect` has closed the old connection, before
-connecting again, rather than before the close. It is still called only by
-`reconnect`.
+It runs once `reconnect` has closed the old connection, before connecting
+again, rather than before the close. As in 0.5, only `reconnect` calls it:
+a connection that ends on its own does not.
 
 `connect` fails with the connection's end if the handshake ended it, even
 when `on_connected` returned `Ok`. `HandshakeContext::recv_raw` returns the

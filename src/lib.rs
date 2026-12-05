@@ -373,7 +373,7 @@ where
     ///
     /// The old connection is closed as [`Self::close`] closes it, and let go
     /// of before connecting again; inbound frames not yet read are
-    /// discarded. The handler's [`ConnectionHandler::on_disconnected`] is
+    /// discarded. The handler's [`ConnectionHandler::on_reconnecting`] is
     /// then called with how it ended, and [`ConnectionHandler::on_connected`]
     /// after reconnecting.
     /// The keepalive timeout does not bound reconnecting; see
@@ -407,7 +407,7 @@ where
                 debug!("Socket loop already stopped during reconnect: {}", e);
             }
         }
-        handler.on_disconnected(self.end_slot.ended_reason()).await;
+        handler.on_reconnecting(self.end_slot.ended_reason()).await;
         Self::connect_with_codec(&url, options, codec, handler).await
     }
 
