@@ -4840,10 +4840,6 @@ async fn test_local_carries_the_peers_answer() {
     }
 }
 
-/// Review probe: `on_disconnected`'s rustdoc says the reason is `Local` (peer
-/// answered reconnect's Close) or the reason the connection had already ended
-/// with. A connection still open whose peer leaves the Close unanswered fits
-/// neither.
 /// `reconnect`'s own Close can end without an answer: the handler is told
 /// `CloseUnanswered`, as `close` would have reported it.
 #[tokio::test]
