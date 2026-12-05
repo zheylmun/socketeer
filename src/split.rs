@@ -19,7 +19,10 @@ use crate::socket_loop::{
     EndSlot, Inbound, TxChannelPayload, encode_open, normal_close, poll_recv_raw, recv_raw,
     send_close, send_confirmed, send_unconfirmed,
 };
-use crate::{CloseReason, Codec, ConnectOptions, ConnectionHandler, Error, NoopHandler, Socketeer};
+use crate::{
+    CloseReason, Codec, ConnectOptions, ConnectionHandler, DataMessage, NoopHandler, RecvError,
+    SendError, SendRawError, Socketeer,
+};
 
 /// The cloneable send half of a [`Socketeer`](crate::Socketeer), produced by
 /// [`Socketeer::split`](crate::Socketeer::split). Clone it to send from
@@ -50,20 +53,21 @@ impl<C: Codec> SocketeerTx<C> {
     /// Encode and send a message, awaiting confirmation that this specific send
     /// reached the socket. See [`Socketeer::send`](crate::Socketeer::send).
     /// # Errors
-    /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
-    /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
-    ///   or, once this side began closing, at once with [`CloseReason::Closing`]
-    pub async fn send(&self, message: C::Tx) -> Result<(), Error> {
+    /// - [`SendError::Encode`] with the [`EncodeError`](crate::EncodeError) [`Codec::encode`] returns, if the value does not encode while the connection is open
+    /// - [`SendError::Closed`] once the connection has ended, with its [`CloseReason`]
+    /// - [`SendError::Closing`] at once, once this side began closing
+    pub async fn send(&self, message: C::Tx) -> Result<(), SendError> {
         let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
-        Ok(self.send_raw(encoded).await?)
+        Ok(self.send_raw(encoded.into()).await?)
     }
 
     /// Send a raw [`Message`], awaiting confirmation, as
     /// [`Socketeer::send_raw`] does, a [`Message::Close`] included.
     /// # Errors
-    /// - The connection's [`CloseReason`] once it has ended, or, once this
-    ///   side began closing, [`CloseReason::Closing`] at once
-    pub async fn send_raw(&self, message: Message) -> Result<(), CloseReason> {
+    /// - [`SendRawError::Closed`] once the connection has ended, with its
+    ///   [`CloseReason`]
+    /// - [`SendRawError::Closing`] at once, once this side began closing
+    pub async fn send_raw(&self, message: Message) -> Result<(), SendRawError> {
         send_confirmed(&self.sender, &self.end_slot, message).await
     }
 
@@ -73,21 +77,22 @@ impl<C: Codec> SocketeerTx<C> {
     /// connection, and surfaces through the receive half and
     /// [`Self::close_reason`].
     /// # Errors
-    /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
-    /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
-    ///   or, once this side began closing, at once with [`CloseReason::Closing`]
-    pub async fn send_unconfirmed(&self, message: C::Tx) -> Result<(), Error> {
+    /// - [`SendError::Encode`] with the [`EncodeError`](crate::EncodeError) [`Codec::encode`] returns, if the value does not encode while the connection is open
+    /// - [`SendError::Closed`] once the connection has ended, with its [`CloseReason`]
+    /// - [`SendError::Closing`] at once, once this side began closing
+    pub async fn send_unconfirmed(&self, message: C::Tx) -> Result<(), SendError> {
         let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
-        Ok(self.send_raw_unconfirmed(encoded).await?)
+        Ok(self.send_raw_unconfirmed(encoded.into()).await?)
     }
 
     /// Send a raw [`Message`] fire-and-forget. See [`Self::send_unconfirmed`].
     /// A [`Message::Close`] begins this side's close and returns once
     /// queued; [`Self::close`] waits for the connection's end and reports it.
     /// # Errors
-    /// - The connection's [`CloseReason`] once it has ended, or, once this
-    ///   side began closing, [`CloseReason::Closing`] at once
-    pub async fn send_raw_unconfirmed(&self, message: Message) -> Result<(), CloseReason> {
+    /// - [`SendRawError::Closed`] once the connection has ended, with its
+    ///   [`CloseReason`]
+    /// - [`SendRawError::Closing`] at once, once this side began closing
+    pub async fn send_raw_unconfirmed(&self, message: Message) -> Result<(), SendRawError> {
         send_unconfirmed(&self.sender, &self.end_slot, message).await
     }
 
@@ -185,21 +190,19 @@ where
     /// Wait for the next decoded message. See
     /// [`Socketeer::next_message`](crate::Socketeer::next_message).
     /// # Errors
-    /// - [`Error::Closed`] once the connection has ended and the frames received
+    /// - [`RecvError::Closed`] once the connection has ended and the frames received
     ///   before the end have been delivered, with its [`CloseReason`]
-    /// - The error [`Codec::decode`] returns if the frame does not decode
-    pub async fn next_message(&mut self) -> Result<C::Rx, Error> {
+    /// - [`RecvError::Decode`] with the [`DecodeError`](crate::DecodeError) [`Codec::decode`] returns, if the message does not decode
+    pub async fn next_message(&mut self) -> Result<C::Rx, RecvError> {
         let message = recv_raw(&mut self.receiver, &self.end_slot).await?;
-        self.codec.decode(&message)
+        Ok(self.codec.decode(message)?)
     }
 
-    /// Wait for the next raw [`Message`] without decoding: a [`Message::Text`]
-    /// or [`Message::Binary`] frame, since the connection handles the control
-    /// frames itself.
+    /// Wait for the next [`DataMessage`] without decoding.
     /// # Errors
     /// - The connection's [`CloseReason`] once it has ended and the frames received
     ///   before the end have been delivered
-    pub async fn next_raw_message(&mut self) -> Result<Message, CloseReason> {
+    pub async fn next_raw_message(&mut self) -> Result<DataMessage, CloseReason> {
         recv_raw(&mut self.receiver, &self.end_slot).await
     }
 
@@ -276,17 +279,19 @@ where
 
 /// Yields each inbound message, decoded, and ends when the connection does,
 /// as [`CloseReason`] sets out. The reason is then available from
-/// [`SocketeerRx::close_reason`].
+/// [`SocketeerRx::close_reason`]. A message that does not decode is yielded as
+/// [`RecvError::Decode`], and the stream goes on.
 impl<C: Codec + Unpin, Handler, const CHANNEL_SIZE: usize> Stream
     for SocketeerRx<C, Handler, CHANNEL_SIZE>
 where
     Handler: ConnectionHandler<C> + Unpin,
 {
-    type Item = Result<C::Rx, Error>;
+    type Item = Result<C::Rx, RecvError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        poll_recv_raw(&mut this.receiver, &this.end_slot, cx)
-            .map(|frame| frame.map(|result| result.and_then(|message| this.codec.decode(&message))))
+        poll_recv_raw(&mut this.receiver, &this.end_slot, cx).map(|frame| {
+            frame.map(|result| result.and_then(|message| Ok(this.codec.decode(message)?)))
+        })
     }
 }

@@ -19,7 +19,7 @@ use tokio::{
     select,
     sync::{
         Notify, mpsc,
-        mpsc::error::{SendError, TrySendError},
+        mpsc::error::{SendError as ChannelClosed, TrySendError},
         oneshot,
     },
     task::coop,
@@ -37,14 +37,17 @@ use tokio_tungstenite::tungstenite::{
 use tracing::{error, instrument, trace};
 
 use crate::stamped::{ClientSocket, LastHeard, kernel_bound};
-use crate::{CLOSE_REPLY_TIMEOUT, CloseReason, Codec, Error, Keepalive, KeepaliveMessage};
+use crate::{
+    CLOSE_REPLY_TIMEOUT, CloseReason, Codec, DataMessage, Keepalive, KeepaliveMessage, RecvError,
+    SendError, SendRawError,
+};
 
 /// A frame to send, paired with a one-shot the loop uses to report the result
 /// of the underlying `sink.send`. `None` for fire-and-forget sends.
 #[derive(Debug)]
 pub(crate) struct TxChannelPayload {
     pub(crate) message: Message,
-    pub(crate) response_tx: Option<oneshot::Sender<Result<(), CloseReason>>>,
+    pub(crate) response_tx: Option<oneshot::Sender<Result<(), SendRawError>>>,
 }
 
 pub(crate) type SocketSink = SplitSink<ClientSocket, Message>;
@@ -69,7 +72,7 @@ impl LoopState {
 struct End {
     reason: CloseReason,
     /// A confirmed send the end left unfinished or failed.
-    failed_send: Option<oneshot::Sender<Result<(), CloseReason>>>,
+    failed_send: Option<oneshot::Sender<Result<(), SendRawError>>>,
 }
 
 /// Where the loop records why the connection ended, shared by every handle.
@@ -79,7 +82,7 @@ struct End {
 #[derive(Debug, Default)]
 pub(crate) struct EndSlot {
     state: Mutex<SlotState>,
-    held: Mutex<Option<Message>>,
+    held: Mutex<Option<DataMessage>>,
     /// Signalled when a handle begins this side's Close, before it waits for
     /// room in the channel, so the reply bound starts then, even while the
     /// loop is behind a blocked write.
@@ -100,7 +103,7 @@ impl EndSlot {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn held(&self) -> MutexGuard<'_, Option<Message>> {
+    fn held(&self) -> MutexGuard<'_, Option<DataMessage>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -130,13 +133,13 @@ impl EndSlot {
     }
 
     /// What a send is refused with before its value is encoded: the recorded
-    /// reason once the connection has ended, or [`CloseReason::Closing`] once
-    /// this side's close has begun, as [`enqueue`] would refuse it.
-    pub(crate) fn ensure_open(&self) -> Result<(), CloseReason> {
+    /// reason once the connection has ended, or [`SendRawError::Closing`]
+    /// once this side's close has begun, as [`enqueue`] would refuse it.
+    pub(crate) fn ensure_open(&self) -> Result<(), SendRawError> {
         let slot = self.lock();
         match &slot.reason {
-            Some(reason) => Err(reason.clone()),
-            None if slot.closing => Err(CloseReason::Closing),
+            Some(reason) => Err(reason.clone().into()),
+            None if slot.closing => Err(SendRawError::Closing),
             None => Ok(()),
         }
     }
@@ -153,13 +156,16 @@ impl EndSlot {
 /// Encode `value` for a typed send, once `open` says the connection has not
 /// ended, so a send reports the end before its value is encoded. The one
 /// check-then-encode step the typed sends share.
-pub(crate) fn encode_open<C: Codec>(
-    open: Result<(), CloseReason>,
+pub(crate) fn encode_open<C: Codec, E>(
+    open: Result<(), E>,
     codec: &C,
     value: &C::Tx,
-) -> Result<Message, Error> {
+) -> Result<DataMessage, SendError>
+where
+    SendError: From<E>,
+{
     open?;
-    codec.encode(value)
+    Ok(codec.encode(value)?)
 }
 
 /// How far this side's close has gone, as the loop sees it.
@@ -227,7 +233,7 @@ impl ClosePhase {
 pub(crate) struct LoopChannels {
     end_slot: Arc<EndSlot>,
     outgoing: mpsc::Receiver<TxChannelPayload>,
-    inbound: mpsc::Sender<Message>,
+    inbound: mpsc::Sender<DataMessage>,
     phase: ClosePhase,
 }
 
@@ -235,7 +241,7 @@ impl LoopChannels {
     pub(crate) fn new(
         end_slot: Arc<EndSlot>,
         outgoing: mpsc::Receiver<TxChannelPayload>,
-        inbound: mpsc::Sender<Message>,
+        inbound: mpsc::Sender<DataMessage>,
     ) -> Self {
         Self {
             end_slot,
@@ -252,7 +258,7 @@ impl LoopChannels {
         let reason = final_reason(end.reason, self.phase);
         self.end_slot.record(reason.clone(), &mut self.outgoing);
         if let Some(response_tx) = end.failed_send {
-            let _ = response_tx.send(Err(reason));
+            let _ = response_tx.send(Err(reason.into()));
         }
         drop(socket);
     }
@@ -272,11 +278,11 @@ pub(crate) async fn send_confirmed(
     sender: &mpsc::Sender<TxChannelPayload>,
     end_slot: &EndSlot,
     message: Message,
-) -> Result<(), CloseReason> {
-    let (tx, rx) = oneshot::channel::<Result<(), CloseReason>>();
+) -> Result<(), SendRawError> {
+    let (tx, rx) = oneshot::channel::<Result<(), SendRawError>>();
     match enqueue(sender, end_slot, message, Some(tx)).await? {
         Enqueued::Queued => confirmed(sender, end_slot, rx).await,
-        Enqueued::CloseUnderWay => Err(CloseReason::Closing),
+        Enqueued::CloseUnderWay => Err(SendRawError::Closing),
     }
 }
 
@@ -284,15 +290,15 @@ pub(crate) async fn send_confirmed(
 async fn confirmed(
     sender: &mpsc::Sender<TxChannelPayload>,
     end_slot: &EndSlot,
-    rx: oneshot::Receiver<Result<(), CloseReason>>,
-) -> Result<(), CloseReason> {
+    rx: oneshot::Receiver<Result<(), SendRawError>>,
+) -> Result<(), SendRawError> {
     if let Ok(result) = rx.await {
         return result;
     }
     // The loop let go of this send without answering: it ended, or its
     // runtime dropped it mid-send. Either way the outgoing channel closes in
     // the step that records the reason, so wait for that.
-    ended(sender, end_slot).await
+    Ok(ended(sender, end_slot).await?)
 }
 
 /// Wait for the connection to end, and return its reason.
@@ -311,10 +317,10 @@ pub(crate) async fn send_unconfirmed(
     sender: &mpsc::Sender<TxChannelPayload>,
     end_slot: &EndSlot,
     message: Message,
-) -> Result<(), CloseReason> {
+) -> Result<(), SendRawError> {
     match enqueue(sender, end_slot, message, None).await? {
         Enqueued::Queued => Ok(()),
-        Enqueued::CloseUnderWay => Err(CloseReason::Closing),
+        Enqueued::CloseUnderWay => Err(SendRawError::Closing),
     }
 }
 
@@ -330,7 +336,7 @@ enum Enqueued {
 /// A Close begins this side's close under the slot's lock, before it waits
 /// for room, so the reply bound covers the frames ahead of it and runs even
 /// if it is cancelled. From then on a send is refused with
-/// [`CloseReason::Closing`], at once or once it has room, never dropped by the
+/// [`SendRawError::Closing`], at once or once it has room, never dropped by the
 /// loop, and a Close queues nothing. Room comes first for the rest, so a send
 /// cancelled while it waits has begun nothing. Once the reason is recorded,
 /// every send returns it.
@@ -338,19 +344,19 @@ async fn enqueue(
     sender: &mpsc::Sender<TxChannelPayload>,
     end_slot: &EndSlot,
     message: Message,
-    response_tx: Option<oneshot::Sender<Result<(), CloseReason>>>,
-) -> Result<Enqueued, CloseReason> {
+    response_tx: Option<oneshot::Sender<Result<(), SendRawError>>>,
+) -> Result<Enqueued, SendRawError> {
     let close = is_close(&message);
     {
         let mut slot = end_slot.lock();
         if let Some(reason) = &slot.reason {
-            return Err(reason.clone());
+            return Err(reason.clone().into());
         }
         if slot.closing {
             return if close {
                 Ok(Enqueued::CloseUnderWay)
             } else {
-                Err(CloseReason::Closing)
+                Err(SendRawError::Closing)
             };
         }
         if close {
@@ -364,10 +370,10 @@ async fn enqueue(
         .map_err(|_| end_slot.ended_reason())?;
     let slot = end_slot.lock();
     if let Some(reason) = &slot.reason {
-        return Err(reason.clone());
+        return Err(reason.clone().into());
     }
     if slot.closing && !close {
-        return Err(CloseReason::Closing);
+        return Err(SendRawError::Closing);
     }
     permit.send(TxChannelPayload {
         message,
@@ -395,8 +401,11 @@ pub(crate) async fn send_close(
 ) -> Result<(), CloseReason> {
     let close = Message::Close(Some(frame));
     let result = match enqueue(sender, end_slot, close, None).await {
-        Ok(Enqueued::Queued | Enqueued::CloseUnderWay) => ended(sender, end_slot).await,
-        Err(reason) => Err(reason),
+        // A Close is never refused with `Closing`: it joins the close.
+        Ok(Enqueued::Queued | Enqueued::CloseUnderWay) | Err(SendRawError::Closing) => {
+            ended(sender, end_slot).await
+        }
+        Err(SendRawError::Closed { reason }) => Err(reason),
     };
     match result {
         Err(reason) if reason.is_graceful() => Ok(()),
@@ -408,12 +417,12 @@ pub(crate) async fn send_close(
 /// has reported the end, so the stream ends after one error.
 #[derive(Debug)]
 pub(crate) struct Inbound {
-    channel: mpsc::Receiver<Message>,
+    channel: mpsc::Receiver<DataMessage>,
     reported: bool,
 }
 
 impl Inbound {
-    pub(crate) fn new(channel: mpsc::Receiver<Message>) -> Self {
+    pub(crate) fn new(channel: mpsc::Receiver<DataMessage>) -> Self {
         Self {
             channel,
             reported: false,
@@ -436,7 +445,7 @@ impl Inbound {
 pub(crate) async fn recv_raw(
     inbound: &mut Inbound,
     end_slot: &EndSlot,
-) -> Result<Message, CloseReason> {
+) -> Result<DataMessage, CloseReason> {
     match inbound.channel.recv().await {
         Some(message) => {
             #[cfg(feature = "tracing")]
@@ -457,7 +466,7 @@ pub(crate) fn poll_recv_raw(
     inbound: &mut Inbound,
     end_slot: &EndSlot,
     cx: &mut Context<'_>,
-) -> Poll<Option<Result<Message, Error>>> {
+) -> Poll<Option<Result<DataMessage, RecvError>>> {
     match inbound.channel.poll_recv(cx) {
         Poll::Ready(Some(message)) => Poll::Ready(Some(Ok(message))),
         Poll::Ready(None) => {
@@ -722,7 +731,7 @@ enum Mode {
 /// nothing to do for, or the connection's end. The one classification the
 /// socket loop and [`crate::HandshakeContext`] share.
 pub(crate) enum Item {
-    Data(Message),
+    Data(DataMessage),
     Control,
     End(Ending),
 }
@@ -731,8 +740,7 @@ impl Item {
     pub(crate) fn of(item: InboundItem) -> Self {
         match item {
             Some(Ok(Message::Close(frame))) => Self::End(Ending::Close(frame)),
-            Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => Self::Data(message),
-            Some(Ok(_)) => Self::Control,
+            Some(Ok(message)) => DataMessage::try_from(message).map_or(Self::Control, Self::Data),
             Some(Err(e)) => Self::End(Ending::Failed(e)),
             None => Self::End(Ending::Closed),
         }
@@ -811,7 +819,7 @@ pub(crate) async fn until<F: Future>(by: Option<Instant>, work: F) -> Result<F::
 /// consumer's channel, whether the loop reads, and the peer's liveness.
 struct Reader<'a> {
     stream: &'a mut SocketStream,
-    sender: &'a mpsc::Sender<Message>,
+    sender: &'a mpsc::Sender<DataMessage>,
     end_slot: &'a EndSlot,
     /// `None` without keepalives.
     liveness: Option<Liveness<'a>>,
@@ -865,7 +873,7 @@ impl Reader<'_> {
 
     /// Hand a data frame to the consumer, or hold it in the [`EndSlot`] while
     /// the receive buffer is full.
-    fn deliver(&mut self, frame: Message, phase: ClosePhase) -> LoopState {
+    fn deliver(&mut self, frame: DataMessage, phase: ClosePhase) -> LoopState {
         match self.sender.try_send(frame) {
             Ok(()) => LoopState::Running,
             Err(TrySendError::Closed(_)) => consumer_gone(phase, self.end_slot),
@@ -883,7 +891,7 @@ impl Reader<'_> {
     /// a full timeout from now, since no answer could be read meanwhile.
     fn room(
         &mut self,
-        permit: Result<mpsc::Permit<'_, Message>, SendError<()>>,
+        permit: Result<mpsc::Permit<'_, DataMessage>, ChannelClosed<()>>,
         phase: ClosePhase,
     ) -> LoopState {
         self.mode = Mode::Reading;
@@ -943,7 +951,7 @@ fn consumer_gone(phase: ClosePhase, end_slot: &EndSlot) -> LoopState {
 /// once they are flushed.
 struct Write {
     frames: VecDeque<Message>,
-    response_tx: Option<oneshot::Sender<Result<(), CloseReason>>>,
+    response_tx: Option<oneshot::Sender<Result<(), SendRawError>>>,
     close: bool,
     /// When the sink first had no room for it, if it has waited.
     waited_since: Option<Instant>,
@@ -952,7 +960,7 @@ struct Write {
 impl Write {
     fn new(
         frames: impl IntoIterator<Item = Message>,
-        response_tx: Option<oneshot::Sender<Result<(), CloseReason>>>,
+        response_tx: Option<oneshot::Sender<Result<(), SendRawError>>>,
     ) -> Self {
         let frames: VecDeque<Message> = frames.into_iter().map(close_message).collect();
         let close = frames.iter().any(is_close);
@@ -1210,7 +1218,7 @@ fn take_outgoing(
         // Close under the slot's lock.
         Some(refused) => {
             if let Some(response_tx) = refused.response_tx {
-                let _ = response_tx.send(Err(CloseReason::Closing));
+                let _ = response_tx.send(Err(SendRawError::Closing));
             }
         }
         None if end_slot.abandoned(*phase) => {
@@ -1340,6 +1348,7 @@ fn keepalive_frames(keepalive: &Keepalive) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
 
     /// The largest `Duration` that can be added to `at` without overflowing.
     fn headroom(at: std::time::Instant) -> Duration {
@@ -1472,7 +1481,12 @@ mod tests {
         ));
         let result = send_confirmed(&sender, &end_slot, Message::text("queued")).await;
         exited.await.unwrap();
-        assert!(matches!(result, Err(CloseReason::Dropped)));
+        assert!(matches!(
+            result,
+            Err(SendRawError::Closed {
+                reason: CloseReason::Dropped
+            })
+        ));
     }
 
     /// A raw Close is a plain send: a graceful end while it is queued is
@@ -1488,7 +1502,12 @@ mod tests {
         ));
         let result = send_confirmed(&sender, &end_slot, Message::Close(None)).await;
         exited.await.unwrap();
-        assert!(matches!(result, Err(CloseReason::Local { .. })));
+        assert!(matches!(
+            result,
+            Err(SendRawError::Closed {
+                reason: CloseReason::Local { .. }
+            })
+        ));
     }
 
     /// A close method succeeds when its Close was queued at a graceful end.
@@ -1548,15 +1567,20 @@ mod tests {
         assert_eq!(reason.to_string(), "socket failed");
         let connect = Error::Connect(tungstenite::Error::ConnectionClosed);
         assert_eq!(connect.to_string(), "WebSocket connect failed");
-        let codec = Error::Codec("bad payload".into());
-        assert_eq!(codec.to_string(), "Codec error");
+        let codec = Error::Decode(crate::DecodeError::Custom("bad payload".into()));
+        assert_eq!(codec.to_string(), "failed to decode a message");
+        assert_eq!(
+            std::error::Error::source(&codec)
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("bad payload")
+        );
     }
 
     #[test]
     fn only_a_close_by_either_side_is_graceful() {
         assert!(CloseReason::Local { reply: None }.is_graceful());
         assert!(CloseReason::Peer { frame: None }.is_graceful());
-        assert!(!CloseReason::Closing.is_graceful());
         assert!(!CloseReason::KeepaliveTimeout.is_graceful());
         assert!(!CloseReason::Dropped.is_graceful());
         for sent in [true, false] {

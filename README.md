@@ -94,13 +94,13 @@ let socketeer: Socketeer<JsonCodec<Msg, Msg>> =
 ### Connection lifecycle hooks
 
 ```rust no_run
-use socketeer::{Codec, ConnectOptions, ConnectionHandler, Error, HandshakeContext, JsonCodec, Socketeer};
+use socketeer::{Codec, ConnectOptions, ConnectionHandler, Error, HandshakeContext, JsonCodec, Message, Socketeer};
 
 struct MyAuthHandler { api_key: String }
 
 impl<C: Codec> ConnectionHandler<C> for MyAuthHandler {
     async fn on_connected(&mut self, ctx: &mut HandshakeContext<'_, C>) -> Result<(), Error> {
-        ctx.send_text(&format!(r#"{{"action":"auth","key":"{}"}}"#, self.api_key)).await?;
+        ctx.send_raw(Message::text(format!(r#"{{"action":"auth","key":"{}"}}"#, self.api_key))).await?;
         let _response = ctx.recv_text().await?;
         Ok(())
     }

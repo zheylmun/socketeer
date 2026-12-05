@@ -1,4 +1,3 @@
-use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -6,7 +5,7 @@ use crate::socket_loop::{
     EndBounds, Ending, Item, SocketSink, SocketStream, answer_close, close_message, encode_open,
     until,
 };
-use crate::{CloseReason, Codec, Error};
+use crate::{CloseReason, Codec, DataMessage, DecodeError, Error, RecvError, SendError};
 
 /// Context available during the WebSocket handshake phase.
 ///
@@ -16,8 +15,9 @@ use crate::{CloseReason, Codec, Error};
 ///
 /// The context is generic over the connection's [`Codec`], so the typed
 /// [`Self::send`] and [`Self::recv`] methods speak the same encoding the rest of
-/// the connection will use. Raw text/binary helpers are provided for protocols
-/// (e.g. IBKR's `api={session}` step) that don't fit the codec's `Tx` shape.
+/// the connection will use. [`Self::send_raw`] sends a frame as-is, for
+/// protocols (e.g. IBKR's `api={session}` step) that don't fit the codec's
+/// `Tx` shape.
 ///
 /// The connection can end during the handshake: the peer's Close
 /// ([`CloseReason::Peer`]), a Close sent from here, which waits within the
@@ -69,17 +69,13 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
 
     /// Encode and send a value using the connection's [`Codec`].
     ///
-    /// A value that encodes to a Close waits for the peer's answer within the
-    /// reply bound and returns `Ok` either way; how the connection ended is
-    /// then recorded (see [`HandshakeContext`]), and connecting fails with it.
-    ///
     /// # Errors
-    /// - [`Error::Closed`] with the recorded [`CloseReason`] once the connection has
+    /// - [`SendError::Closed`] with the recorded [`CloseReason`] once the connection has
     ///   ended (see [`HandshakeContext`]), and on every call after that
-    /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
-    pub async fn send(&mut self, value: &C::Tx) -> Result<(), Error> {
+    /// - [`SendError::Encode`] with the [`EncodeError`](crate::EncodeError) [`Codec::encode`] returns, if the value does not encode while the connection is open
+    pub async fn send(&mut self, value: &C::Tx) -> Result<(), SendError> {
         let message = encode_open(self.check_ended(), self.codec, value)?;
-        Ok(self.send_frame(message).await?)
+        Ok(self.send_frame(message.into()).await?)
     }
 
     /// Send one frame, or return the recorded end once there is one. A Close
@@ -130,62 +126,56 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
 
     /// Receive and decode the next message using the connection's [`Codec`].
     ///
-    /// Skips ping/pong protocol frames. The peer's Close is returned as
-    /// [`Error::Closed`] with [`CloseReason::Peer`], carrying its frame,
+    /// The peer's Close is returned as
+    /// [`RecvError::Closed`] with [`CloseReason::Peer`], carrying its frame,
     /// whatever the codec.
     /// # Errors
-    /// - [`Error::Closed`] with the recorded [`CloseReason`] once the connection has
+    /// - [`RecvError::Closed`] with the recorded [`CloseReason`] once the connection has
     ///   ended (see [`HandshakeContext`]), and on every call after that
-    /// - The error [`Codec::decode`] returns if the frame does not decode
-    pub async fn recv(&mut self) -> Result<C::Rx, Error> {
+    /// - [`RecvError::Decode`] with the [`DecodeError`](crate::DecodeError) [`Codec::decode`] returns, if the message does not decode
+    pub async fn recv(&mut self) -> Result<C::Rx, RecvError> {
         let frame = self.recv_raw().await?;
-        self.codec.decode(&frame)
+        Ok(self.codec.decode(frame)?)
     }
 
-    /// Send a raw text frame during the handshake.
-    ///
-    /// Useful for protocols whose handshake messages don't fit the codec's `Tx`
-    /// type (e.g. IBKR's literal `api={session_id}` auth string).
+    /// Send a raw [`Message`] during the handshake, without running the codec:
+    /// a data frame the codec's `Tx` does not fit (e.g. IBKR's literal
+    /// `api={session_id}` auth string, sent as [`Message::text`]), a control
+    /// frame such as a Ping, or a [`Message::Close`], which waits for
+    /// the peer's answer within the reply bound and returns `Ok` either way;
+    /// how the connection ended is then recorded (see [`HandshakeContext`]),
+    /// and connecting fails with it.
     /// # Errors
     /// - The recorded [`CloseReason`] once the connection has ended (see
     ///   [`HandshakeContext`]), and on every call after that
-    pub async fn send_text(&mut self, text: &str) -> Result<(), CloseReason> {
-        self.send_frame(Message::Text(text.into())).await
-    }
-
-    /// Send a raw binary frame during the handshake.
-    /// # Errors
-    /// - The recorded [`CloseReason`] once the connection has ended (see
-    ///   [`HandshakeContext`]), and on every call after that
-    pub async fn send_binary(&mut self, bytes: impl Into<Bytes>) -> Result<(), CloseReason> {
-        self.send_frame(Message::Binary(bytes.into())).await
+    pub async fn send_raw(&mut self, message: Message) -> Result<(), CloseReason> {
+        self.send_frame(message).await
     }
 
     /// Receive the next text message during the handshake.
     ///
-    /// Skips ping/pong protocol messages. Returns an error if a binary frame
-    /// is received, or if the connection closes.
+    /// Returns an error if a Binary message is received, or if the connection
+    /// closes.
     /// # Errors
-    /// - [`Error::Closed`] with the recorded [`CloseReason`] once the connection has
+    /// - [`RecvError::Closed`] with the recorded [`CloseReason`] once the connection has
     ///   ended (see [`HandshakeContext`]), and on every call after that
-    /// - [`Error::UnexpectedMessageType`] if a binary message is received
-    pub async fn recv_text(&mut self) -> Result<String, Error> {
+    /// - [`RecvError::Decode`] with [`DecodeError::UnexpectedMessage`], handing it back, if a Binary message is received
+    pub async fn recv_text(&mut self) -> Result<String, RecvError> {
         match self.recv_raw().await? {
-            Message::Text(text) => Ok(text.to_string()),
-            other => Err(Error::UnexpectedMessageType(Box::new(other))),
+            DataMessage::Text(text) => Ok(text.to_string()),
+            binary @ DataMessage::Binary(_) => Err(DecodeError::UnexpectedMessage(binary).into()),
         }
     }
 
     /// Receive the next data frame during the handshake without decoding.
     ///
-    /// Skips ping/pong protocol messages, returning the next
-    /// [`Message::Text`] or [`Message::Binary`] frame as-is. The peer's
-    /// [`Message::Close`] ends the connection, and is returned as
-    /// [`CloseReason::Peer`] with its frame.
+    /// Returns the next [`DataMessage`] as-is. The peer's [`Message::Close`]
+    /// ends the connection, and is returned as [`CloseReason::Peer`] with its
+    /// frame.
     /// # Errors
     /// - The recorded [`CloseReason`] once the connection has ended (see
     ///   [`HandshakeContext`]), and on every call after that
-    pub async fn recv_raw(&mut self) -> Result<Message, CloseReason> {
+    pub async fn recv_raw(&mut self) -> Result<DataMessage, CloseReason> {
         loop {
             self.check_ended()?;
             match Item::of(self.stream.next().await) {
@@ -224,7 +214,7 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
 /// # Example
 ///
 /// ```rust,no_run
-/// use socketeer::{Codec, ConnectionHandler, HandshakeContext, Error};
+/// use socketeer::{Codec, ConnectionHandler, HandshakeContext, Error, Message};
 ///
 /// struct AlpacaAuth {
 ///     api_key: String,
@@ -236,10 +226,10 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
 ///         // Wait for the welcome frame
 ///         let _ = ctx.recv_raw().await?;
 ///         // Send auth as plain text — works regardless of the negotiated codec
-///         ctx.send_text(&format!(
+///         ctx.send_raw(Message::text(format!(
 ///             r#"{{"action":"auth","key":"{}","secret":"{}"}}"#,
 ///             self.api_key, self.api_secret
-///         )).await?;
+///         ))).await?;
 ///         let _ = ctx.recv_raw().await?;
 ///         Ok(())
 ///     }

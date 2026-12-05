@@ -13,9 +13,9 @@ mod stamped;
 pub use bytes::Bytes;
 #[cfg(feature = "msgpack")]
 pub use codec::MsgPackCodec;
-pub use codec::{Codec, JsonCodec, RawCodec};
+pub use codec::{Codec, DataMessage, DecodeError, EncodeError, JsonCodec, RawCodec};
 pub use config::{ConnectOptions, ConnectOptionsBuilder, Keepalive, KeepaliveMessage};
-pub use error::{CloseReason, Error};
+pub use error::{CloseReason, Error, RecvError, SendError, SendRawError};
 pub use handler::{ConnectionHandler, HandshakeContext, NoopHandler};
 #[cfg(all(feature = "mocking", feature = "msgpack"))]
 pub use mock_server::msgpack_echo_server;
@@ -23,8 +23,15 @@ pub use mock_server::msgpack_echo_server;
 pub use mock_server::{
     EchoControlMessage, WebSocketStreamType, auth_echo_server, echo_server, get_mock_address,
 };
+/// The `rmp-serde` whose errors [`EncodeError::MsgPack`] and
+/// [`DecodeError::MsgPack`] carry.
+#[cfg(feature = "msgpack")]
+pub use rmp_serde;
+/// The `serde_json` whose error [`EncodeError::Json`] and
+/// [`DecodeError::Json`] carry.
+pub use serde_json;
 pub use split::{ReuniteError, SocketeerRx, SocketeerTx};
-pub use tokio_tungstenite::tungstenite::{self, Message, http};
+pub use tokio_tungstenite::tungstenite::{self, Message, Utf8Bytes, http};
 
 use socket_loop::{
     EndBounds, EndSlot, Inbound, LoopChannels, TxChannelPayload, encode_open, normal_close,
@@ -63,7 +70,7 @@ pub const CLOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `C`: A [`Codec`] that defines the connection's `Tx` and `Rx` types and how
 ///   they map to WebSocket frames. Use [`JsonCodec`] for the common case,
 ///   [`MsgPackCodec`] (behind the `msgpack` feature) for `MessagePack`, or
-///   [`RawCodec`] for direct [`Message`] access.
+///   [`RawCodec`] to send and receive each [`DataMessage`] as it is.
 /// - `Handler`: A [`ConnectionHandler`] for lifecycle hooks (auth, subscriptions).
 ///   Defaults to [`NoopHandler`] for the simple case.
 /// - `CHANNEL_SIZE`: Capacity of the internal mpsc channels between the
@@ -99,18 +106,20 @@ where
 
 /// Yields each inbound message, decoded, and ends when the connection does,
 /// as [`CloseReason`] sets out. The reason is then available from
-/// [`Socketeer::close_reason`].
+/// [`Socketeer::close_reason`]. A message that does not decode is yielded as
+/// [`RecvError::Decode`], and the stream goes on.
 impl<C: Codec + Unpin, Handler, const CHANNEL_SIZE: usize> Stream
     for Socketeer<C, Handler, CHANNEL_SIZE>
 where
     Handler: ConnectionHandler<C> + Unpin,
 {
-    type Item = Result<C::Rx, Error>;
+    type Item = Result<C::Rx, RecvError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        poll_recv_raw(&mut this.receiver, &this.end_slot, cx)
-            .map(|frame| frame.map(|result| result.and_then(|message| this.codec.decode(&message))))
+        poll_recv_raw(&mut this.receiver, &this.end_slot, cx).map(|frame| {
+            frame.map(|result| result.and_then(|message| Ok(this.codec.decode(message)?)))
+        })
     }
 }
 
@@ -189,7 +198,7 @@ where
         }
 
         let (tx_tx, tx_rx) = mpsc::channel::<TxChannelPayload>(CHANNEL_SIZE);
-        let (rx_tx, rx_rx) = mpsc::channel::<Message>(CHANNEL_SIZE);
+        let (rx_tx, rx_rx) = mpsc::channel::<DataMessage>(CHANNEL_SIZE);
         let end_slot = Arc::<EndSlot>::default();
         let keepalive = options.keepalive.clone();
         // Built before the task, so a task its runtime drops before it first
@@ -279,13 +288,13 @@ where
     ///
     /// # Errors
     ///
-    /// - [`Error::Closed`] once the connection has ended and the frames received
+    /// - [`RecvError::Closed`] once the connection has ended and the frames received
     ///   before the end have been delivered, with its [`CloseReason`]
-    /// - The error [`Codec::decode`] returns if the frame does not decode
+    /// - [`RecvError::Decode`] with the [`DecodeError`] [`Codec::decode`] returns, if the message does not decode
     #[cfg_attr(feature = "tracing", instrument(skip(self)))]
-    pub async fn next_message(&mut self) -> Result<C::Rx, Error> {
+    pub async fn next_message(&mut self) -> Result<C::Rx, RecvError> {
         let message = recv_raw(&mut self.receiver, &self.end_slot).await?;
-        self.codec.decode(&message)
+        Ok(self.codec.decode(message)?)
     }
 
     /// Encode and send a message via the connection's [`Codec`].
@@ -293,18 +302,17 @@ where
     ///
     /// # Errors
     ///
-    /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
-    /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
-    ///   or, once this side began closing, at once with [`CloseReason::Closing`]
+    /// - [`SendError::Encode`] with the [`EncodeError`] [`Codec::encode`] returns, if the value does not encode while the connection is open
+    /// - [`SendError::Closed`] once the connection has ended, with its [`CloseReason`]
+    /// - [`SendError::Closing`] at once, once this side began closing
     #[cfg_attr(feature = "tracing", instrument(skip(self, message)))]
-    pub async fn send(&self, message: C::Tx) -> Result<(), Error> {
+    pub async fn send(&self, message: C::Tx) -> Result<(), SendError> {
         let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
-        Ok(self.send_raw(encoded).await?)
+        Ok(self.send_raw(encoded.into()).await?)
     }
 
-    /// Receive the next raw [`Message`] from the WebSocket connection without
-    /// running the codec: a [`Message::Text`] or [`Message::Binary`] frame,
-    /// since the connection handles the control frames itself.
+    /// Receive the next [`DataMessage`] from the WebSocket connection without
+    /// running the codec.
     ///
     /// Useful to handle a message that the codec would reject.
     ///
@@ -312,7 +320,7 @@ where
     ///
     /// - The connection's [`CloseReason`] once it has ended and the frames received
     ///   before the end have been delivered
-    pub async fn next_raw_message(&mut self) -> Result<Message, CloseReason> {
+    pub async fn next_raw_message(&mut self) -> Result<DataMessage, CloseReason> {
         recv_raw(&mut self.receiver, &self.end_slot).await
     }
 
@@ -328,10 +336,11 @@ where
     ///
     /// # Errors
     ///
-    /// - The connection's [`CloseReason`] once it has ended, or, once this
-    ///   side began closing (a [`Message::Close`] sent here begins it),
-    ///   [`CloseReason::Closing`] at once
-    pub async fn send_raw(&self, message: Message) -> Result<(), CloseReason> {
+    /// - [`SendRawError::Closed`] once the connection has ended, with its
+    ///   [`CloseReason`]
+    /// - [`SendRawError::Closing`] at once, once this side began closing (a
+    ///   [`Message::Close`] sent here begins it)
+    pub async fn send_raw(&self, message: Message) -> Result<(), SendRawError> {
         send_confirmed(&self.sender, &self.end_slot, message).await
     }
 
