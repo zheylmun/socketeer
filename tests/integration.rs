@@ -4839,3 +4839,43 @@ async fn test_local_carries_the_peers_answer() {
         );
     }
 }
+
+/// Review probe: `on_disconnected`'s rustdoc says the reason is `Local` (peer
+/// answered reconnect's Close) or the reason the connection had already ended
+/// with. A connection still open whose peer leaves the Close unanswered fits
+/// neither.
+/// `reconnect`'s own Close can end without an answer: the handler is told
+/// `CloseUnanswered`, as `close` would have reported it.
+#[tokio::test]
+async fn test_on_disconnected_hears_an_unanswered_reconnect_close() {
+    use std::sync::{Arc, Mutex};
+    struct Record(Arc<Mutex<Vec<CloseReason>>>);
+    impl<C: Codec> ConnectionHandler<C> for Record {
+        async fn on_disconnected(&mut self, reason: CloseReason) {
+            self.0.lock().unwrap().push(reason);
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let server_address = get_mock_address(support::never_reads).await;
+    let options = ConnectOptions::builder().no_keepalive().build();
+    let socketeer = Socketeer::<EchoJson, Record>::connect_with_codec(
+        &format!("ws://{server_address}"),
+        options,
+        JsonCodec::new(),
+        Record(seen.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(socketeer.close_reason().is_none());
+    // The server never reads, so the new connection may not come up either;
+    // only the old connection's end matters here.
+    let _ = timeout(CLOSE_REPLY_TIMEOUT * 3, socketeer.reconnect()).await;
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [CloseReason::CloseUnanswered { sent: true, .. }]
+        ),
+        "got {seen:?}"
+    );
+}
