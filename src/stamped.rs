@@ -1,7 +1,6 @@
 //! The client's socket, which records when it last heard the peer: when it
 //! read anything from it, so a peer still sending a frame counts as heard
-//! before the frame is complete, or when the peer took bytes a blocked write
-//! was waiting to send, which a link that has gone half-open never does.
+//! before the frame is complete.
 
 use std::io;
 use std::pin::Pin;
@@ -12,7 +11,6 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::task::coop::has_budget_remaining;
 use tokio::time::Instant;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls,
@@ -49,45 +47,11 @@ impl LastHeard {
     }
 }
 
-/// A socket that stamps a [`LastHeard`] whenever a read returns bytes, or a
-/// write that found the send buffer full makes progress.
+/// A socket that stamps a [`LastHeard`] whenever a read returns bytes.
 #[derive(Debug)]
 pub(crate) struct Stamped<S> {
     inner: S,
     last_heard: Arc<LastHeard>,
-    /// The last write found the send buffer full.
-    write_blocked: bool,
-}
-
-impl<S> Stamped<S> {
-    /// Note a write's outcome: progress after the send buffer was full means
-    /// the peer took bytes, so it is heard. A write that was pending with the
-    /// task's budget spent was suspended by the scheduler, not by a full send
-    /// buffer, so `had_budget` false leaves the buffer's state as it was.
-    fn wrote(&mut self, poll: &Poll<io::Result<usize>>, had_budget: bool) {
-        match poll {
-            Poll::Pending if had_budget => self.write_blocked = true,
-            Poll::Pending => {}
-            Poll::Ready(Ok(written)) if *written > 0 && self.write_blocked => {
-                self.write_blocked = false;
-                self.last_heard.stamp();
-            }
-            Poll::Ready(_) => self.write_blocked = false,
-        }
-    }
-}
-
-impl<S: AsyncWrite + Unpin> Stamped<S> {
-    /// Run a write on the inner socket and note its outcome.
-    fn write_noted(
-        &mut self,
-        write: impl FnOnce(Pin<&mut S>) -> Poll<io::Result<usize>>,
-    ) -> Poll<io::Result<usize>> {
-        let had_budget = has_budget_remaining();
-        let poll = write(Pin::new(&mut self.inner));
-        self.wrote(&poll, had_budget);
-        poll
-    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Stamped<S> {
@@ -111,7 +75,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Stamped<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.write_noted(|inner| inner.poll_write(cx, buf))
+        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -127,7 +91,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Stamped<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.write_noted(|inner| inner.poll_write_vectored(cx, bufs))
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -137,8 +101,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Stamped<S> {
 
 /// Connect to `request`'s host as `tokio_tungstenite::connect_async` does,
 /// over a [`Stamped`] socket, and return the socket's [`LastHeard`] with it.
+/// With `unacknowledged` (from [`kernel_bound`]), the kernel fails the
+/// socket once written data has gone that long unacknowledged.
 pub(crate) async fn connect(
     request: impl IntoClientRequest,
+    unacknowledged: Option<Duration>,
 ) -> Result<(ClientSocket, Response, Arc<LastHeard>), tungstenite::Error> {
     let request = request.into_client_request()?;
     let uri = request.uri();
@@ -154,49 +121,80 @@ pub(crate) async fn connect(
         })
         .ok_or(tungstenite::Error::Url(UrlError::UnsupportedUrlScheme))?;
     let tcp = TcpStream::connect(format!("{host}:{port}")).await?;
+    bound_unacknowledged(&tcp, unacknowledged)?;
     let last_heard = Arc::new(LastHeard::new());
     let socket = Stamped {
         inner: tcp,
         last_heard: Arc::clone(&last_heard),
-        write_blocked: false,
     };
     let (socket, response) = client_async_tls(request, socket).await?;
     Ok((socket, response, last_heard))
 }
 
-#[cfg(test)]
+/// The bound [`connect`] has the kernel put on unacknowledged writes for a
+/// keepalive `timeout`, so a socket time-out is that bound passing: on Linux,
+/// the timeout as `TCP_USER_TIMEOUT` takes it, at least a millisecond (0
+/// would mean the system default), or none above the `i32::MAX` milliseconds
+/// the kernel accepts. Elsewhere none.
+pub(crate) fn kernel_bound(timeout: Option<Duration>) -> Option<Duration> {
+    const MOST: Duration = Duration::from_millis(i32::MAX.unsigned_abs() as u64);
+    timeout
+        .filter(|timeout| cfg!(target_os = "linux") && *timeout <= MOST)
+        .map(|timeout| timeout.max(Duration::from_millis(1)))
+}
+
+/// Have the kernel fail `tcp` once written data has gone `bound`
+/// unacknowledged: `TCP_USER_TIMEOUT`, on Linux.
+#[cfg(target_os = "linux")]
+fn bound_unacknowledged(tcp: &TcpStream, bound: Option<Duration>) -> io::Result<()> {
+    match bound {
+        Some(bound) => socket2::SockRef::from(tcp).set_tcp_user_timeout(Some(bound)),
+        None => Ok(()),
+    }
+}
+
+/// Elsewhere the OS's own retransmission limit bounds it.
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
+fn bound_unacknowledged(_tcp: &TcpStream, _bound: Option<Duration>) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
 
-    /// A write that tokio's cooperative budget suspends has not found the
-    /// send buffer full: the peer must not count as heard when the next
-    /// write goes through. Here the peer never reads, and a few hundred
-    /// bytes fill no send buffer, so nothing shows the peer took bytes.
     #[tokio::test]
-    async fn a_budget_suspended_write_is_not_the_peer_heard() {
+    async fn the_kernel_bounds_unacknowledged_writes() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-        let (_peer_never_reads, _) = accepted.unwrap();
-        let last_heard = Arc::new(LastHeard::new());
-        let mut socket = Stamped {
-            inner: client.unwrap(),
-            last_heard: Arc::clone(&last_heard),
-            write_blocked: false,
-        };
-        let opened = last_heard.get();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        // 300 one-byte writes in one task poll: tokio's budget of 128
-        // suspends one with a Pending although the send buffer has room.
-        for _ in 0..300 {
-            socket.write_all(b"x").await.unwrap();
-        }
+        let (client, _accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let client = client.unwrap();
+        bound_unacknowledged(&client, Some(Duration::from_millis(1500))).unwrap();
+        let set = socket2::SockRef::from(&client).tcp_user_timeout().unwrap();
+        assert_eq!(set, Some(Duration::from_millis(1500)));
+    }
+}
+
+#[cfg(test)]
+mod kernel_bound_tests {
+    use super::*;
+
+    #[test]
+    fn the_kernel_bound_is_the_timeout_within_what_the_kernel_takes() {
+        let linux = |bound: Option<Duration>| bound.filter(|_| cfg!(target_os = "linux"));
+        let most = Duration::from_millis(i32::MAX.unsigned_abs().into());
+        assert_eq!(kernel_bound(None), None);
         assert_eq!(
-            last_heard.get(),
-            opened,
-            "300 bytes to a peer that never reads stamped it heard {:?} after it opened",
-            last_heard.get() - opened
+            kernel_bound(Some(Duration::from_secs(3))),
+            linux(Some(Duration::from_secs(3)))
+        );
+        assert_eq!(kernel_bound(Some(most)), linux(Some(most)));
+        assert_eq!(kernel_bound(Some(most + Duration::from_millis(1))), None);
+        assert_eq!(kernel_bound(Some(Duration::MAX)), None);
+        assert_eq!(
+            kernel_bound(Some(Duration::from_micros(10))),
+            linux(Some(Duration::from_millis(1)))
         );
     }
 }

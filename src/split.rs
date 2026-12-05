@@ -12,12 +12,12 @@ use std::task::{Context, Poll};
 use futures::Stream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, protocol::CloseFrame};
 use url::Url;
 
 use crate::socket_loop::{
-    EndSlot, Inbound, TxChannelPayload, poll_recv_raw, recv_raw, send_close, send_confirmed,
-    send_unconfirmed,
+    EndSlot, Inbound, TxChannelPayload, encode_open, normal_close, poll_recv_raw, recv_raw,
+    send_close, send_confirmed, send_unconfirmed,
 };
 use crate::{CloseReason, Codec, ConnectOptions, ConnectionHandler, Error, NoopHandler, Socketeer};
 
@@ -51,17 +51,18 @@ impl<C: Codec> SocketeerTx<C> {
     /// reached the socket. See [`Socketeer::send`](crate::Socketeer::send).
     /// # Errors
     /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
-    /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`]
+    /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
+    ///   or, once this side began closing, at once with [`CloseReason::Closing`]
     pub async fn send(&self, message: C::Tx) -> Result<(), Error> {
-        self.end_slot.ensure_open()?;
-        let encoded = self.codec.encode(&message)?;
+        let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
         Ok(self.send_raw(encoded).await?)
     }
 
     /// Send a raw [`Message`], awaiting confirmation, as
     /// [`Socketeer::send_raw`] does, a [`Message::Close`] included.
     /// # Errors
-    /// - The connection's [`CloseReason`] once it has ended
+    /// - The connection's [`CloseReason`] once it has ended, or, once this
+    ///   side began closing, [`CloseReason::Closing`] at once
     pub async fn send_raw(&self, message: Message) -> Result<(), CloseReason> {
         send_confirmed(&self.sender, &self.end_slot, message).await
     }
@@ -73,16 +74,19 @@ impl<C: Codec> SocketeerTx<C> {
     /// [`Self::close_reason`].
     /// # Errors
     /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
-    /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`]
+    /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
+    ///   or, once this side began closing, at once with [`CloseReason::Closing`]
     pub async fn send_unconfirmed(&self, message: C::Tx) -> Result<(), Error> {
-        self.end_slot.ensure_open()?;
-        let encoded = self.codec.encode(&message)?;
+        let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
         Ok(self.send_raw_unconfirmed(encoded).await?)
     }
 
     /// Send a raw [`Message`] fire-and-forget. See [`Self::send_unconfirmed`].
+    /// A [`Message::Close`] begins this side's close and returns once
+    /// queued; [`Self::close`] waits for the connection's end and reports it.
     /// # Errors
-    /// - The connection's [`CloseReason`] once it has ended
+    /// - The connection's [`CloseReason`] once it has ended, or, once this
+    ///   side began closing, [`CloseReason::Closing`] at once
     pub async fn send_raw_unconfirmed(&self, message: Message) -> Result<(), CloseReason> {
         send_unconfirmed(&self.sender, &self.end_slot, message).await
     }
@@ -93,17 +97,46 @@ impl<C: Codec> SocketeerTx<C> {
         self.end_slot.reason()
     }
 
-    /// Send a graceful close frame. The receive half observes its stream
-    /// ending as the signal that the connection has closed.
+    /// Close the connection and wait for it to end: it succeeds when the
+    /// peer answers, or closed first. The Close carries
+    /// [`CloseCode::Normal`](tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal);
+    /// [`Self::close_with`] sends one of your own, and is otherwise this.
+    /// The receive half observes its stream
+    /// ending as the signal that the connection has closed, after the frames
+    /// the peer sent before its reply.
     ///
-    /// Succeeds once the Close has gone out, or when the connection has
-    /// already ended gracefully, by either side
-    /// ([`CloseReason::is_graceful`]).
+    /// Returns once the connection has ended, whichever handle began the
+    /// close. It succeeds when the connection ended gracefully, by either
+    /// side ([`CloseReason::is_graceful`]).
+    ///
+    /// The close waits for the peer's reply within the reply bound, as
+    /// [`Socketeer::close`](crate::Socketeer::close) sets out. While the
+    /// receive half's buffer is full, the peer's reply waits unread behind
+    /// it, and the bound ends the close unanswered.
     /// # Errors
-    /// - The connection's [`CloseReason`] if it ended, or ends before the
-    ///   Close goes out, other than gracefully
+    /// - The connection's [`CloseReason`] if it ended other than gracefully,
+    ///   such as [`CloseReason::CloseUnanswered`]
     pub async fn close(&self) -> Result<(), CloseReason> {
-        send_close(&self.sender, &self.end_slot).await
+        self.close_with(normal_close()).await
+    }
+
+    /// Close the connection as [`Self::close`] does, with `frame` as this
+    /// side's Close: a close code and reason of your own. A close already
+    /// under way is joined, and `frame` is not sent.
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - the Close to send. RFC 6455 limits its reason to 123
+    ///   bytes and its code to those
+    ///   [`CloseCode::is_allowed`](tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::is_allowed)
+    ///   accepts; a frame breaking either rule is sent as is, and the peer
+    ///   may reject it in its answer (see
+    ///   [`CloseReason::Local`])
+    ///
+    /// # Errors
+    /// - As [`Self::close`]
+    pub async fn close_with(&self, frame: CloseFrame) -> Result<(), CloseReason> {
+        send_close(&self.sender, &self.end_slot, frame).await
     }
 }
 

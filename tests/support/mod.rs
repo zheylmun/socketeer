@@ -84,6 +84,27 @@ pub async fn control_then_silent(
     Ok(true)
 }
 
+/// How long [`slow_close_server`] takes to answer a Close.
+pub const CLOSE_REPLY_DELAY: Duration = Duration::from_millis(150);
+
+/// A live peer that reads everything and answers a Close after
+/// [`CLOSE_REPLY_DELAY`].
+///
+/// # Errors
+/// Never; the signature matches [`socketeer::get_mock_address`].
+pub async fn slow_close_server(mut ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
+    while let Some(Ok(frame)) = ws.next().await {
+        if matches!(frame, Message::Close(_)) {
+            sleep(CLOSE_REPLY_DELAY).await;
+            // Reading on drives out the close reply tungstenite queued.
+            let _ = ws.flush().await;
+            while let Some(Ok(_)) = ws.next().await {}
+            break;
+        }
+    }
+    Ok(true)
+}
+
 /// Interval between [`chatty_server`] frames.
 pub const CHATTY_PERIOD: Duration = Duration::from_millis(150);
 /// Number of frames [`chatty_server`] sends.
@@ -128,6 +149,7 @@ pub async fn burst_then_silent_server(ws: WebSocketStreamType) -> Result<bool, t
 ///
 /// # Errors
 /// Never; the signature matches [`socketeer::get_mock_address`].
+#[cfg(not(target_os = "linux"))]
 pub async fn ticking_slow_reader(ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
     let (mut sink, mut stream) = ws.split();
     tokio::spawn(async move {
@@ -144,6 +166,88 @@ pub async fn ticking_slow_reader(ws: WebSocketStreamType) -> Result<bool, tungst
     Ok(true)
 }
 
+/// How often [`heartbeat_never_reads`] sends its frame.
+const HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
+
+/// A peer that sends `frame` every [`HEARTBEAT_PERIOD`] for ten seconds and
+/// never reads, so it never answers a Close.
+///
+/// # Errors
+/// Never; the signature matches [`socketeer::get_mock_address`].
+pub async fn heartbeat_never_reads(
+    ws: WebSocketStreamType,
+    frame: Message,
+) -> Result<bool, tungstenite::Error> {
+    let (mut sink, _unread) = ws.split();
+    for _ in 0..100 {
+        sleep(HEARTBEAT_PERIOD).await;
+        if sink.send(frame.clone()).await.is_err() {
+            break;
+        }
+    }
+    Ok(true)
+}
+
+/// A peer that reads until this side's Close, then, after 200 ms, resets
+/// the TCP connection without answering it.
+///
+/// # Errors
+/// Never; the signature matches [`socketeer::get_mock_address`].
+///
+/// # Panics
+/// - If the mock server's stream is not plain TCP (it always is)
+pub async fn reset_after_close(mut ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
+    while let Some(Ok(frame)) = ws.next().await {
+        if matches!(frame, Message::Close(_)) {
+            break;
+        }
+    }
+    sleep(Duration::from_millis(200)).await;
+    reset_after_upgrade(ws).await
+}
+
+/// How long [`mute_reading_peer`] holds its socket after the client closes
+/// its own.
+const MUTE_PEER_HOLD: Duration = Duration::from_secs(30);
+
+/// A peer on a plain thread that accepts the upgrade, then reads and
+/// discards everything and never writes, so it never answers a Close. The
+/// receiver fires when its read sees the client's socket close.
+///
+/// # Panics
+/// - On the peer's thread, if the upgrade request cannot be read or answered
+#[must_use]
+pub fn mute_reading_peer() -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<()>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut socket = tungstenite::accept(socket).unwrap();
+        let mut buffer = [0u8; 4096];
+        while let Ok(1..) = socket.get_mut().read(&mut buffer) {}
+        let _ = closed_tx.send(());
+        std::thread::sleep(MUTE_PEER_HOLD);
+    });
+    (address, closed_rx)
+}
+
+/// How long [`late_reader`] waits before it starts reading.
+pub const LATE_READER_DELAY: Duration = Duration::from_millis(600);
+
+/// A healthy peer that starts reading only after [`LATE_READER_DELAY`],
+/// then reads everything and answers a Close.
+///
+/// # Errors
+/// Never; the signature matches [`socketeer::get_mock_address`].
+pub async fn late_reader(mut ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
+    sleep(LATE_READER_DELAY).await;
+    // Reading on drives out the close reply tungstenite queues.
+    while let Some(Ok(_)) = ws.next().await {}
+    Ok(true)
+}
+
 /// A peer that reads one frame, then resets the TCP connection.
 ///
 /// # Errors
@@ -156,6 +260,25 @@ pub async fn reset_after_first_frame(
 ) -> Result<bool, tungstenite::Error> {
     let _ = ws.next().await;
     reset_after_upgrade(ws).await
+}
+
+/// Number of frames [`burst_then_slow_close`] sends on connect.
+pub const BURST_FRAMES: usize = 8;
+
+/// A peer that sends `"burst-0"`.. on connect, [`BURST_FRAMES`] in all, then
+/// behaves as [`slow_close_server`].
+///
+/// # Errors
+/// - If sending a burst frame fails
+/// # Panics
+/// - If serializing an [`EchoControlMessage`] to JSON fails (infallible in practice)
+pub async fn burst_then_slow_close(
+    mut ws: WebSocketStreamType,
+) -> Result<bool, tungstenite::Error> {
+    for i in 0..BURST_FRAMES {
+        ws.send(echo_text(format!("burst-{i}"))).await?;
+    }
+    slow_close_server(ws).await
 }
 
 /// A peer that accepts the upgrade, then resets the TCP connection at once.
@@ -199,6 +322,26 @@ pub fn into_tcp(ws: WebSocketStreamType) -> tokio::net::TcpStream {
         unreachable!("the mock server accepts plain TCP")
     };
     tcp
+}
+
+/// A peer that never reads and, after `delay`, ends its side of the TCP
+/// connection (a FIN, with no Close), then holds the socket open.
+///
+/// # Errors
+/// Never; the signature matches [`socketeer::get_mock_address`].
+///
+/// # Panics
+/// - If the mock server's stream is not plain TCP (it always is)
+pub async fn fin_after(
+    ws: WebSocketStreamType,
+    delay: Duration,
+) -> Result<bool, tungstenite::Error> {
+    use tokio::io::AsyncWriteExt;
+    let mut tcp = into_tcp(ws);
+    sleep(delay).await;
+    let _ = tcp.shutdown().await;
+    sleep(Duration::from_secs(5)).await;
+    Ok(true)
 }
 
 /// A peer that never reads, so this side's Close stays unanswered.
