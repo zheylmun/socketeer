@@ -309,13 +309,10 @@ async fn test_handler_reconnect() {
     socketeer = socketeer.reconnect().await.unwrap();
 
     assert_eq!(*connected_count.lock().await, 2);
+    let seen = disconnected.lock().await.clone();
     assert!(
-        matches!(
-            disconnected.lock().await.as_slice(),
-            [CloseReason::Local { .. }]
-        ),
-        "got {:?}",
-        disconnected.lock().await
+        matches!(seen.as_slice(), [CloseReason::Local { .. }]),
+        "got {seen:?}"
     );
 
     // Verify connection still works after reconnect
@@ -330,13 +327,13 @@ async fn test_handler_reconnect() {
     socketeer.send(EchoControlMessage::Close).await.unwrap();
     assert!(socketeer.next_message().await.is_err());
     assert!(socketeer.reconnect().await.is_err());
+    let seen = disconnected.lock().await.clone();
     assert!(
         matches!(
-            disconnected.lock().await.as_slice(),
+            seen.as_slice(),
             [CloseReason::Local { .. }, CloseReason::Peer { .. }]
         ),
-        "got {:?}",
-        disconnected.lock().await
+        "got {seen:?}"
     );
 }
 
