@@ -2,7 +2,9 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::socket_loop::{EndBounds, Item, SocketSink, SocketStream, answer_close, encode_open};
+use crate::socket_loop::{
+    EndBounds, Item, SocketSink, SocketStream, answer_close, close_message, encode_open, until,
+};
 use crate::{CloseReason, Codec, Error};
 
 /// Context available during the WebSocket handshake phase.
@@ -17,7 +19,9 @@ use crate::{CloseReason, Codec, Error};
 /// (e.g. IBKR's `api={session}` step) that don't fit the codec's `Tx` shape.
 ///
 /// The connection can end during the handshake: the peer's Close
-/// ([`CloseReason::Peer`]), a Close sent from here ([`CloseReason::Local`]),
+/// ([`CloseReason::Peer`]), a Close sent from here, which waits within the
+/// reply bound for the peer's answer ([`CloseReason::Local`], or
+/// [`CloseReason::CloseUnanswered`] without one),
 /// or a failed read or send ([`CloseReason::Socket`], or
 /// [`CloseReason::KeepaliveTimeout`] when the kernel's bound under
 /// [`Keepalive::timeout`](crate::Keepalive::timeout) failed it). The peer's
@@ -63,6 +67,11 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
     }
 
     /// Encode and send a value using the connection's [`Codec`].
+    ///
+    /// A value that encodes to a Close waits for the peer's answer within the
+    /// reply bound and returns `Ok` either way; how the connection ended is
+    /// then recorded (see [`HandshakeContext`]), and connecting fails with it.
+    ///
     /// # Errors
     /// - [`Error::Closed`] with the recorded [`CloseReason`] once the connection has
     ///   ended (see [`HandshakeContext`]), and on every call after that
@@ -73,17 +82,48 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
     }
 
     /// Send one frame, or return the recorded end once there is one. A Close
-    /// that goes out ends the connection as this side's.
+    /// that goes out ends the connection as this side's, once the peer
+    /// answers it or the reply bound passes. A Close, raw frame or not, goes
+    /// out as the loop sends it: after any Pong owed, and as a Close
+    /// tungstenite knows of, so nothing follows it.
     async fn send_frame(&mut self, message: Message) -> Result<(), CloseReason> {
         self.check_ended()?;
         let close = crate::socket_loop::is_close(&message);
-        if let Err(error) = self.sink.send(message).await {
+        let sent = if close {
+            match self.sink.flush().await {
+                Ok(()) => self.sink.send(close_message(message)).await,
+                failed => failed,
+            }
+        } else {
+            self.sink.send(message).await
+        };
+        if let Err(error) = sent {
             return Err(self.end(self.bounds.socket_failed(error)));
         }
         if close {
-            self.end(CloseReason::Local);
+            self.await_answer().await;
         }
         Ok(())
+    }
+
+    /// Wait for the peer to answer this side's Close, within the reply bound,
+    /// discarding data frames meanwhile. Unanswered is recorded first, so a
+    /// caller that stops waiting still finds the end.
+    async fn await_answer(&mut self) {
+        self.end(CloseReason::CloseUnanswered { sent: true });
+        let stream = &mut *self.stream;
+        let answered = until(self.bounds.reply_by(), async {
+            loop {
+                match Item::of(stream.next().await) {
+                    Item::Data(_) | Item::Control => {}
+                    Item::End(ending) => return ending.is_close(),
+                }
+            }
+        })
+        .await;
+        if answered == Ok(true) {
+            self.ended = Some(CloseReason::Local);
+        }
     }
 
     /// Receive and decode the next message using the connection's [`Codec`].

@@ -502,6 +502,43 @@ async fn test_handshake_close_fails_connect_with_its_reason() {
     );
 }
 
+/// A Close sent from the handshake waits for the peer's answer within the
+/// reply bound; unanswered, connecting fails with `CloseUnanswered`.
+#[tokio::test]
+async fn test_handshake_close_unanswered_fails_connect_unanswered() {
+    struct ClosesHere;
+    impl ConnectionHandler<RawCodec> for ClosesHere {
+        async fn on_connected(
+            &mut self,
+            ctx: &mut HandshakeContext<'_, RawCodec>,
+        ) -> Result<(), Error> {
+            ctx.send(&Message::Close(None)).await
+        }
+    }
+    let server_address = get_mock_address(support::never_reads).await;
+    let result = timeout(
+        CLOSE_REPLY_TIMEOUT + DETECTION_BUDGET,
+        Socketeer::<RawCodec, ClosesHere>::connect_with_codec(
+            &format!("ws://{server_address}"),
+            ConnectOptions::builder().no_keepalive().build(),
+            RawCodec,
+            ClosesHere,
+        ),
+    )
+    .await
+    .expect("the handshake's close hung");
+    assert!(
+        matches!(
+            &result,
+            Err(Error::Closed {
+                reason: CloseReason::CloseUnanswered { sent: true, .. }
+            })
+        ),
+        "got {:?}",
+        result.map(drop)
+    );
+}
+
 /// A peer's close during the handshake reaches `recv_text` as the peer's
 /// close, as it does `recv`, not as an unexpected message.
 #[tokio::test]
@@ -1259,7 +1296,7 @@ async fn test_keepalive_close_returns_when_the_close_goes_unanswered() {
     let closed = timeout(CLOSE_REPLY_TIMEOUT + DETECTION_BUDGET, socketeer.close())
         .await
         .expect("close hung on an unanswered Close");
-    assert!(closed.is_ok(), "got {closed:?}");
+    assert_unanswered(closed, true);
     let elapsed = started.elapsed();
     assert!(
         elapsed >= CLOSE_REPLY_TIMEOUT,
@@ -1280,7 +1317,7 @@ async fn test_close_without_keepalives_is_bounded() {
     let closed = timeout(CLOSE_REPLY_TIMEOUT + DETECTION_BUDGET, socketeer.close())
         .await
         .expect("close hung on an unanswered Close without keepalives");
-    assert!(closed.is_ok(), "got {closed:?}");
+    assert_unanswered(closed, true);
 }
 
 /// A keepalive interval or timeout too large to fall due counts as absent
@@ -1315,7 +1352,17 @@ async fn test_keepalive_timeout_close_returns_when_the_close_goes_unanswered() {
     let closed = timeout(DETECTION_BUDGET * 2, socketeer.close())
         .await
         .expect("close hung on an unanswered Close");
-    assert!(closed.is_ok(), "got {closed:?}");
+    assert_unanswered(closed, true);
+}
+
+/// Asserts a close ended without the peer's answer, its Close sent or not as
+/// `sent` says.
+#[track_caller]
+fn assert_unanswered(closed: Result<(), CloseReason>, sent: bool) {
+    match closed {
+        Err(CloseReason::CloseUnanswered { sent: was, .. }) if was == sent => {}
+        other => panic!("expected CloseUnanswered {{ sent: {sent} }}, got {other:?}"),
+    }
 }
 
 /// Drains the receive half after this side's close, which must yield no
@@ -1350,13 +1397,19 @@ async fn tx_close_reason(
             .await
             .unwrap();
     let (tx, mut rx) = socketeer.split();
-    tx.close().await.unwrap();
+    let closed = tx.close().await;
     while let Some(item) = timeout(DETECTION_BUDGET * 2, rx.next())
         .await
         .expect("stream hung")
     {
-        item.unwrap();
+        if item.is_err() {
+            break;
+        }
     }
+    assert_eq!(
+        closed.is_ok(),
+        matches!(tx.close_reason(), Some(CloseReason::Local))
+    );
     tx.close_reason()
 }
 
@@ -1367,10 +1420,10 @@ async fn test_answered_close_is_local() {
     assert!(matches!(reason, Some(CloseReason::Local)), "got {reason:?}");
 }
 
-/// A send while this side's Close waits for its reply fails with the reason
-/// the connection records.
+/// A send after this side's close returns fails with the reason the
+/// connection recorded.
 #[tokio::test]
-async fn test_send_while_close_waits_reports_the_recorded_reason() {
+async fn test_send_after_close_reports_the_recorded_reason() {
     let server_address = get_mock_address(support::never_reads).await;
     let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<EchoJson> =
@@ -1378,12 +1431,12 @@ async fn test_send_while_close_waits_reports_the_recorded_reason() {
             .await
             .unwrap();
     let (tx, _rx) = socketeer.split();
-    tx.close().await.unwrap();
+    assert_unanswered(tx.close().await, true);
     let sent = timeout(Duration::from_secs(2), tx.send_raw(Message::text("late")))
         .await
         .expect("send hung");
     assert!(
-        matches!(sent, Err(CloseReason::Local)),
+        matches!(sent, Err(CloseReason::CloseUnanswered { sent: true, .. })),
         "send returned {sent:?}, recorded {:?}",
         tx.close_reason()
     );
@@ -1582,10 +1635,10 @@ fn test_close_after_the_loops_runtime_shut_down_returns_dropped() {
     );
 }
 
-/// A second close while the first waits for its reply waits for the same
-/// end, here the reply bound, and succeeds.
+/// Every close returns at the connection's end, here the reply bound,
+/// whichever clone began it, with the same result: unanswered.
 #[tokio::test]
-async fn test_second_tx_close_while_the_first_waits_waits_for_the_end() {
+async fn test_every_tx_close_returns_at_the_end() {
     let server_address = get_mock_address(support::never_reads).await;
     let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<EchoJson> =
@@ -1594,17 +1647,23 @@ async fn test_second_tx_close_while_the_first_waits_waits_for_the_end() {
             .unwrap();
     let (tx, _rx) = socketeer.split();
     let second = tx.clone();
-    tx.close().await.unwrap();
-    assert!(tx.close_reason().is_none(), "the close ended early");
+    let first = tokio::spawn(async move {
+        let closed = tx.close().await;
+        (closed, tx.close_reason())
+    });
+    sleep(Duration::from_millis(100)).await;
+    assert!(second.close_reason().is_none(), "the close ended early");
     let closed = timeout(CLOSE_REPLY_TIMEOUT * 2, second.close())
         .await
         .expect("close hung");
-    assert!(closed.is_ok(), "got {closed:?}");
-    assert!(
-        matches!(second.close_reason(), Some(CloseReason::Local)),
-        "returned before the end: {:?}",
-        second.close_reason()
-    );
+    let (first_closed, first_reason) = first.await.unwrap();
+    for (closed, reason) in [
+        (closed, second.close_reason()),
+        (first_closed, first_reason),
+    ] {
+        assert!(reason.is_some(), "returned before the end");
+        assert_unanswered(closed, true);
+    }
 }
 
 /// Closing the send half after the peer closed succeeds.
@@ -1715,26 +1774,26 @@ async fn test_close_sent_as_a_raw_frame_ends_local() {
 }
 
 /// A peer that ends the connection without answering this side's Close
-/// still ends as this side's close, not a socket failure.
+/// leaves the close unanswered, not a socket failure.
 #[tokio::test]
-async fn test_close_the_peer_drops_is_local() {
+async fn test_close_the_peer_drops_is_unanswered() {
     let reason = tx_close_reason(
         get_mock_address(support::drop_on_close).await,
         interval_options(),
     )
     .await;
-    assert!(matches!(reason, Some(CloseReason::Local)), "got {reason:?}");
+    assert_unanswered(reason.map_or(Ok(()), Err), true);
 }
 
-/// A close the peer never answers ends as this side's, unanswered.
+/// A close the peer never answers ends unanswered, at the reply bound.
 #[tokio::test]
-async fn test_unanswered_close_is_local_and_unanswered() {
+async fn test_unanswered_close_is_unanswered() {
     let reason = tx_close_reason(
         get_mock_address(support::never_reads).await,
         deadline_options(),
     )
     .await;
-    assert!(matches!(reason, Some(CloseReason::Local)), "got {reason:?}");
+    assert_unanswered(reason.map_or(Ok(()), Err), true);
 }
 
 /// Without a timeout, a close that lands just before a keepalive falls due
@@ -2153,7 +2212,7 @@ async fn test_a_blocked_write_holds_the_keepalive_deadline() {
     let closed = timeout(DETECTION_BUDGET * 2, tx.close())
         .await
         .expect("close hung behind the blocked write");
-    assert!(closed.is_ok(), "got {closed:?}");
+    assert_unanswered(closed, false);
 }
 
 /// On Linux, with a timeout, the kernel ends a write the peer takes none of
@@ -2335,9 +2394,9 @@ async fn test_cancelled_send_keeps_the_connection() {
     socketeer.close().await.unwrap();
 }
 
-/// A send half's close, while the receive half is too slow to drain a full
-/// buffer, ends as this side's close: the peer's answer is never read, but
-/// the peer was not silent.
+/// A send half's close, while the receive half is slow to drain a full
+/// buffer, ends as this side's close once the reader catches up within the
+/// reply bound: the peer was not silent.
 #[tokio::test]
 async fn test_tx_close_with_slow_reader_ends_as_local() {
     let server_address = get_mock_address(support::backpressure_probe_server).await;
@@ -2347,9 +2406,10 @@ async fn test_tx_close_with_slow_reader_ends_as_local() {
             .unwrap();
     let (tx, mut rx) = socketeer.split();
     sleep(Duration::from_millis(100)).await; // the burst fills the buffer
-    tx.close().await.unwrap();
-    sleep(DETECTION_BUDGET * 2).await; // the slow consumer
+    let closing = tokio::spawn(async move { tx.close().await });
+    sleep(KEEPALIVE_TIMEOUT / 2).await; // the slow consumer
     assert_ends_local(&mut rx).await;
+    closing.await.unwrap().unwrap();
 }
 
 /// Dropping the send half after its close leaves the close this side's: the
@@ -2527,8 +2587,8 @@ async fn test_close_after_the_peer_closed_succeeds() {
 }
 
 /// Closes against a peer that keeps sending `frame` but never answers the
-/// Close, with a keepalive timeout set, and asserts `close`
-/// returns Ok well within the timeout's bound.
+/// Close, with a keepalive timeout set, and asserts `close` returns
+/// unanswered well within the timeout's bound.
 async fn close_against_heartbeat(frame: Message) {
     const TIMEOUT: Duration = Duration::from_millis(300);
     let server_address =
@@ -2542,7 +2602,7 @@ async fn close_against_heartbeat(frame: Message) {
             .unwrap();
     sleep(Duration::from_millis(50)).await;
     let closed = timeout(TIMEOUT * 10, socketeer.close()).await;
-    assert!(matches!(closed, Ok(Ok(()))), "got {closed:?}");
+    assert_unanswered(closed.expect("close hung"), true);
 }
 
 /// A peer that keeps pinging does not answer this side's Close: the close
@@ -2559,8 +2619,8 @@ async fn test_close_bounded_with_timeout_against_streaming_peer() {
     close_against_heartbeat(Message::text("tick")).await;
 }
 
-/// A send after this side's close is refused with the reason the connection
-/// then ends with, even when the peer resets instead of answering.
+/// A send after this side's close returns is refused with the reason the
+/// connection ended with, unanswered when the peer resets instead.
 #[tokio::test]
 async fn test_send_after_close_refused_with_the_final_reason() {
     let server_address = get_mock_address(support::reset_after_close).await;
@@ -2568,18 +2628,11 @@ async fn test_send_after_close_refused_with_the_final_reason() {
         .await
         .unwrap();
     let (tx, mut rx) = socketeer.split();
-    tx.close().await.unwrap();
+    assert_unanswered(tx.close().await, true);
     let refused = tx.send_raw(Message::text("after close")).await;
-    assert!(
-        matches!(refused, Err(CloseReason::Local)),
-        "got {refused:?}"
-    );
+    assert_unanswered(refused, true);
     while let Ok(Ok(_)) = timeout(Duration::from_secs(3), rx.next_raw_message()).await {}
-    assert!(
-        matches!(rx.close_reason(), Some(CloseReason::Local)),
-        "got {:?}",
-        rx.close_reason()
-    );
+    assert_unanswered(rx.close_reason().map_or(Ok(()), Err), true);
 }
 
 /// With no keepalive, a close this side began against a peer that never
@@ -2608,7 +2661,7 @@ async fn test_abandoned_close_without_keepalive_releases_the_socket() {
             .await
             .unwrap();
     let (tx, rx) = socketeer.split();
-    tx.close().await.unwrap();
+    assert_unanswered(tx.close().await, true);
     drop((tx, rx));
     assert!(timeout(Duration::from_secs(2), released).await.is_ok());
 }
@@ -2829,12 +2882,13 @@ async fn test_close_after_backpressure_keeps_the_frames_before_the_reply() {
     let (tx, mut rx) = socketeer.split();
     // Far past interval + timeout, with the one-slot buffer full.
     sleep(Duration::from_millis(800)).await;
-    tx.close().await.unwrap();
+    let closing = tokio::spawn(async move { tx.close().await });
     sleep(Duration::from_millis(50)).await;
     let mut received = Vec::new();
     while let Some(item) = timeout(Duration::from_secs(3), rx.next()).await.unwrap() {
         received.push(item.unwrap());
     }
+    closing.await.unwrap().unwrap();
     assert_eq!(received.len(), support::BURST_FRAMES, "got {received:?}");
     assert!(
         matches!(rx.close_reason(), Some(CloseReason::Local)),
@@ -3053,34 +3107,33 @@ async fn test_reconnect_after_a_failure_with_a_held_frame_returns() {
         .expect("reconnect hung after the connection failed");
 }
 
-/// Contract 4: once this side's Close has gone out, the end is `Local`,
-/// whatever ends it. Here the runtime shuts down while the close waits.
+/// Contract 2: once this side's Close has gone out, any end but the peer's
+/// answer is `CloseUnanswered`. Here the runtime shuts down while the close
+/// waits.
 #[test]
-fn close_out_then_runtime_shutdown_is_local() {
+fn close_out_then_runtime_shutdown_is_unanswered() {
     let server_runtime = tokio::runtime::Runtime::new().unwrap();
     let server_address = server_runtime.block_on(get_mock_address(support::never_reads));
     let loop_runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (tx, rx, closed) = loop_runtime.block_on(async {
+    let (tx, rx) = loop_runtime.block_on(async {
         let options = ConnectOptions::builder().no_keepalive().build();
         let socketeer: Socketeer<RawCodec> =
             Socketeer::connect_with(&format!("ws://{server_address}"), options)
                 .await
                 .unwrap();
         let (tx, rx) = socketeer.split();
-        let closed = tx.close().await;
-        (tx, rx, closed)
+        let closer = tx.clone();
+        tokio::spawn(async move { closer.close().await });
+        // Long enough for the Close to go out, well inside the reply bound.
+        sleep(Duration::from_millis(200)).await;
+        (tx, rx)
     });
-    assert!(closed.is_ok(), "close: {closed:?}");
     assert!(tx.close_reason().is_none(), "still waiting for the reply");
     drop(loop_runtime);
-    let reason = rx.close_reason();
-    assert!(
-        matches!(reason, Some(CloseReason::Local)),
-        "the Close went out and close() returned Ok, but the end is {reason:?}"
-    );
+    assert_unanswered(rx.close_reason().map_or(Ok(()), Err), true);
 }
 
 /// A frame held under backpressure is still delivered, before the end, when
@@ -3850,11 +3903,10 @@ async fn test_a_send_after_a_close_began_behind_a_blocked_write_is_refused_at_on
 /// A close begun and then cancelled before its Close was queued, after which
 /// every send handle is dropped while the receive half lives on. Contract 2
 /// ("a close dropped before it returns still ends the connection within it")
-/// and `CloseReason::Local`'s doc ("or the close this side began passed its
-/// reply bound before the Close could go out") make the end `Local`;
-/// `CloseReason::Dropped` is for handles dropped *without* closing.
+/// makes the end `CloseUnanswered { sent: false }`; `CloseReason::Dropped` is
+/// for handles dropped *without* closing.
 #[tokio::test]
-async fn test_a_cancelled_close_then_every_sender_dropped_ends_local() {
+async fn test_a_cancelled_close_then_every_sender_dropped_ends_unanswered() {
     let server_address = get_mock_address(echo_server).await;
     let mut outcomes = Vec::new();
     for _ in 0..40 {
@@ -3889,7 +3941,9 @@ async fn test_a_cancelled_close_then_every_sender_dropped_ends_local() {
         outcomes.push(format!("{reason:?}"));
     }
     assert!(
-        outcomes.iter().all(|o| o == "Local"),
+        outcomes
+            .iter()
+            .all(|o| o == "CloseUnanswered { sent: false }"),
         "outcomes: {outcomes:?}"
     );
 }
@@ -4039,19 +4093,23 @@ async fn peer_reporting_after_close(
     (format!("ws://{address}"), reported)
 }
 
-async fn raw_frame_close_then(after_close: Vec<u8>) -> Vec<u8> {
+/// A Close, code 1000 reason "bye", built as a raw frame.
+fn raw_frame_close() -> Message {
     use tokio_tungstenite::tungstenite::protocol::{
         CloseFrame,
         frame::{Frame, coding::CloseCode},
     };
+    Message::Frame(Frame::close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "bye".into(),
+    })))
+}
+
+async fn raw_frame_close_then(after_close: Vec<u8>) -> Vec<u8> {
     let (url, reported) = peer_reporting_after_close(after_close).await;
     let options = ConnectOptions::builder().no_keepalive().build();
     let socketeer: Socketeer<RawCodec> = Socketeer::connect_with(&url, options).await.unwrap();
-    let close = Frame::close(Some(CloseFrame {
-        code: CloseCode::Normal,
-        reason: "bye".into(),
-    }));
-    socketeer.send_raw(Message::Frame(close)).await.unwrap();
+    socketeer.send_raw(raw_frame_close()).await.unwrap();
     let after = timeout(Duration::from_secs(3), reported)
         .await
         .expect("peer hung")
@@ -4096,7 +4154,9 @@ async fn test_a_typed_send_after_the_close_began_is_local_even_unencodable() {
             .await
             .unwrap();
     let (tx, _rx) = socketeer.split();
-    tx.close().await.unwrap();
+    let closer = tx.clone();
+    tokio::spawn(async move { closer.close().await });
+    sleep(Duration::from_millis(100)).await;
     assert!(tx.close_reason().is_none(), "the close is still under way");
     let value = Unencodable::from([((1, 2), 3)]);
     let sends = [
@@ -4239,6 +4299,45 @@ async fn test_no_pong_after_a_close_under_a_ping_flood() {
     assert_eq!(
         leaked, 0,
         "{leaked} of {trials} closes were followed by a frame"
+    );
+}
+
+/// A handler that sends a Close built as a raw frame during the handshake.
+struct RawFrameCloseInHandshake;
+
+impl ConnectionHandler<RawCodec> for RawFrameCloseInHandshake {
+    async fn on_connected(
+        &mut self,
+        ctx: &mut HandshakeContext<'_, RawCodec>,
+    ) -> Result<(), Error> {
+        ctx.send(&raw_frame_close()).await
+    }
+}
+
+/// Contract 4 and `close_message`: a Close sent as a raw frame during the
+/// handshake is this side's Close, so no Pong follows it.
+#[tokio::test]
+async fn test_no_pong_after_a_raw_frame_close_in_the_handshake() {
+    let (url, reported) = peer_reporting_after_close(vec![0x89, 0x00]).await;
+    let options = ConnectOptions::builder().no_keepalive().build();
+    let connecting = tokio::spawn(async move {
+        Socketeer::<RawCodec, _>::connect_with_codec(
+            &url,
+            options,
+            RawCodec,
+            RawFrameCloseInHandshake,
+        )
+        .await
+        .map(|_| ())
+    });
+    let after = timeout(Duration::from_secs(3), reported)
+        .await
+        .expect("peer hung")
+        .unwrap();
+    connecting.abort();
+    assert!(
+        after.is_empty(),
+        "frames sent after this side's Close (opcodes): {after:?}"
     );
 }
 

@@ -82,6 +82,8 @@ impl<C: Codec> SocketeerTx<C> {
     }
 
     /// Send a raw [`Message`] fire-and-forget. See [`Self::send_unconfirmed`].
+    /// A [`Message::Close`] begins this side's close and returns once
+    /// queued; [`Self::close`] waits for the connection's end and reports it.
     /// # Errors
     /// - The connection's [`CloseReason`] once it has ended, or, once this
     ///   side began closing, [`CloseReason::Local`] at once
@@ -95,22 +97,22 @@ impl<C: Codec> SocketeerTx<C> {
         self.end_slot.reason()
     }
 
-    /// Send a graceful close frame. The receive half observes its stream
-    /// ending as the signal that the connection has closed, after the
-    /// frames the peer sent before its reply.
+    /// Close the connection and wait for it to end: it succeeds when the
+    /// peer answers, or closed first. The receive half observes its stream
+    /// ending as the signal that the connection has closed, after the frames
+    /// the peer sent before its reply.
     ///
-    /// Returns once the Close has gone out, or, while another close is
-    /// already under way, once the connection has ended. It succeeds then,
-    /// or when the connection has ended gracefully, by either side
-    /// ([`CloseReason::is_graceful`]).
+    /// Returns once the connection has ended, whichever handle began the
+    /// close. It succeeds when the connection ended gracefully, by either
+    /// side ([`CloseReason::is_graceful`]).
     ///
-    /// The connection then waits for the peer's reply within the reply bound,
-    /// as [`Socketeer::close`](crate::Socketeer::close) sets out. While the
+    /// The close waits for the peer's reply within the reply bound, as
+    /// [`Socketeer::close`](crate::Socketeer::close) sets out. While the
     /// receive half's buffer is full, the peer's reply waits unread behind
-    /// it, and the bound ends the close.
+    /// it, and the bound ends the close unanswered.
     /// # Errors
-    /// - The connection's [`CloseReason`] if it ended, or ends before this
-    ///   returns, other than gracefully
+    /// - The connection's [`CloseReason`] if it ended other than gracefully,
+    ///   such as [`CloseReason::CloseUnanswered`]
     pub async fn close(&self) -> Result<(), CloseReason> {
         send_close(&self.sender, &self.end_slot).await
     }

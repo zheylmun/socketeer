@@ -58,16 +58,26 @@ pub enum Error {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum CloseReason {
-    /// This side closed it: a Close from this side went out, by any path
-    /// (such as [`Socketeer::close`](crate::Socketeer::close) or
-    /// [`SocketeerTx::close`](crate::SocketeerTx::close)), whatever happened
-    /// while it waited for the peer's, or the close this side began passed
-    /// its reply bound (see [`CLOSE_REPLY_TIMEOUT`](crate::CLOSE_REPLY_TIMEOUT))
-    /// before the Close could go out. A send refused once this side has
-    /// begun closing carries it too, at once and before the connection
-    /// ends: from the moment any handle's close begins, or a
+    /// This side closed it and the peer answered: a Close from this side
+    /// went out, by any path (such as
+    /// [`Socketeer::close`](crate::Socketeer::close) or
+    /// [`SocketeerTx::close`](crate::SocketeerTx::close)), and the peer's
+    /// Close came back, completing the closing handshake. A send refused
+    /// once this side has begun closing carries it too, at once and before
+    /// the connection ends: from the moment any handle's close begins, or a
     /// [`Message::Close`] is sent raw.
     Local,
+    /// A close this side began ended without the peer's answer: the reply
+    /// bound (see [`CLOSE_REPLY_TIMEOUT`](crate::CLOSE_REPLY_TIMEOUT))
+    /// passed, or every handle went, first, or, once this side's Close went
+    /// out, the socket ended or failed or the runtime running the connection
+    /// shut down. A socket that fails before the Close goes out ends the
+    /// connection with its own reason, such as [`CloseReason::Socket`].
+    #[non_exhaustive]
+    CloseUnanswered {
+        /// Whether this side's Close went out before the end.
+        sent: bool,
+    },
     /// The peer closed it before this side's Close went out.
     #[non_exhaustive]
     Peer {
@@ -91,16 +101,19 @@ pub enum CloseReason {
     /// The socket failed.
     Socket(Arc<tungstenite::Error>),
     /// The handles that send, or the one that receives, were dropped without
-    /// closing the connection, or the runtime running it shut down. Dropping a
-    /// handle sends no Close; call [`Socketeer::close`](crate::Socketeer::close)
-    /// or [`SocketeerTx::close`](crate::SocketeerTx::close) first to end it
-    /// [`CloseReason::Local`].
+    /// closing the connection, or the runtime running it shut down before
+    /// this side's Close went out (after it, see
+    /// [`CloseReason::CloseUnanswered`]). Dropping a handle sends no Close;
+    /// call [`Socketeer::close`](crate::Socketeer::close) or
+    /// [`SocketeerTx::close`](crate::SocketeerTx::close) first to close it.
     Dropped,
 }
 
 impl CloseReason {
     /// Whether the connection was closed by either side, rather than failing
     /// or being abandoned: [`CloseReason::Local`] or [`CloseReason::Peer`].
+    /// A close the peer left unanswered ([`CloseReason::CloseUnanswered`])
+    /// is not.
     #[must_use]
     pub fn is_graceful(&self) -> bool {
         matches!(self, Self::Local | Self::Peer { .. })
@@ -111,6 +124,12 @@ impl fmt::Display for CloseReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Local => f.write_str("closed by this side"),
+            Self::CloseUnanswered { sent: true } => {
+                f.write_str("closed by this side, unanswered by the peer")
+            }
+            Self::CloseUnanswered { sent: false } => {
+                f.write_str("closed by this side before its Close could go out")
+            }
             Self::Peer { frame: Some(frame) } => write!(f, "closed by the peer ({frame})"),
             Self::Peer { frame: None } => f.write_str("closed by the peer"),
             Self::KeepaliveTimeout => f.write_str("peer silent past the keepalive deadline"),

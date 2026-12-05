@@ -317,9 +317,11 @@ where
     /// Send a raw [`Message`] to the WebSocket connection without running the codec.
     ///
     /// Useful for sending control frames or pre-encoded payloads. A
-    /// [`Message::Close`] sent this way is an ordinary send, so a connection
-    /// that has already ended, gracefully or not, is an error; [`Self::close`]
-    /// is the close that succeeds on a graceful end.
+    /// [`Message::Close`] sent this way, such as one with a close code of
+    /// your own, begins this side's close and returns once the frame is
+    /// written, without waiting for the peer's reply; a later
+    /// [`Self::close`] waits for the connection's end and reports it. A
+    /// connection that has already ended, gracefully or not, is an error.
     ///
     /// # Errors
     ///
@@ -374,21 +376,25 @@ where
         Self::connect_with_codec(&url, options, codec, handler).await
     }
 
-    /// Close the WebSocket connection gracefully, and wait for it to end.
+    /// Close the WebSocket connection and wait for it to end: it succeeds
+    /// when the peer answers, or closed first.
     ///
     /// The Close follows any frame already queued. The close waits for the
     /// peer's reply to this side's Close, within the reply bound (see
     /// [`CLOSE_REPLY_TIMEOUT`]), which starts when the close begins. The
     /// bound covers frames queued ahead of the Close, a write the peer has
-    /// stopped taking, and the reply; once it passes, the connection ends
-    /// [`CloseReason::Local`]. A close dropped before it returns still ends
-    /// the connection within the bound. Inbound frames not yet read are
-    /// discarded, since this consumes the handle that would read them.
+    /// stopped taking, and the reply. The connection ends
+    /// [`CloseReason::Local`] when the peer answers; how it ends otherwise is
+    /// set out under [`CloseReason::CloseUnanswered`]. A close dropped before
+    /// it returns still ends the connection within the bound. Inbound frames
+    /// not yet read are discarded, since this consumes the handle that would
+    /// read them.
     ///
     /// # Errors
     /// - The connection's [`CloseReason`] if it did not end gracefully (the
-    ///   reason is not [`is_graceful`](CloseReason::is_graceful)). A close
-    ///   the peer made first, or never answers, succeeds.
+    ///   reason is not [`is_graceful`](CloseReason::is_graceful)), such as
+    ///   [`CloseReason::CloseUnanswered`]. A close the peer made first
+    ///   succeeds.
     #[cfg_attr(feature = "tracing", instrument(skip(self)))]
     pub async fn close(self) -> Result<(), CloseReason> {
         #[cfg(feature = "tracing")]
@@ -417,10 +423,9 @@ async fn shut_down(
         () = receiver.discard() => unreachable!("discarding never ends"),
     };
     drop(receiver);
-    // Once this side's Close is out the connection ends Local, so the send's
-    // result is the close's; wait for the loop to let go first. A loop its
-    // runtime cancelled has already made the send fail with Dropped, so its
-    // join error adds nothing.
+    // The close returns once the connection has ended; wait for the loop to
+    // let go of the socket too. A loop its runtime cancelled has already
+    // recorded Dropped, so its join error adds nothing.
     let _ = socket_handle.await;
     closed
 }

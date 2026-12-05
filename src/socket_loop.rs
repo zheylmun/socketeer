@@ -189,6 +189,11 @@ impl ClosePhase {
         matches!(self, Self::Closing { sent: true, .. })
     }
 
+    /// The end of a close the peer has not answered.
+    fn unanswered(self) -> CloseReason {
+        CloseReason::CloseUnanswered { sent: self.sent() }
+    }
+
     /// `by`, or the close's reply bound when that comes first, since nothing
     /// the peer does postpones it.
     fn no_later_than_reply(self, by: Option<Instant>) -> Option<Instant> {
@@ -216,8 +221,8 @@ impl ClosePhase {
 /// Its one release path records the reason before either channel closes:
 /// [`LoopChannels::settle`] at the loop's end, or dropping it when the loop
 /// is dropped first, as when its runtime shuts down, which records
-/// [`CloseReason::Dropped`] (or [`CloseReason::Local`], once this side's
-/// Close has gone out). Recording keeps the first reason, so the drop after
+/// [`CloseReason::Dropped`] (or [`CloseReason::CloseUnanswered`], once this
+/// side's Close has gone out). Recording keeps the first reason, so the drop after
 /// a settle changes nothing.
 pub(crate) struct LoopChannels {
     end_slot: Arc<EndSlot>,
@@ -371,8 +376,9 @@ async fn enqueue(
     Ok(Enqueued::Queued)
 }
 
-/// Send a close frame via the tx channel and wait for confirmation. A
-/// connection that ends gracefully, by either side, counts as closed.
+/// Send a close frame via the tx channel, or join the close under way, and
+/// wait for the connection to end. A connection that ends gracefully, by
+/// either side, counts as closed.
 pub(crate) async fn send_close(
     sender: &mpsc::Sender<TxChannelPayload>,
     end_slot: &EndSlot,
@@ -381,11 +387,8 @@ pub(crate) async fn send_close(
         code: tungstenite::protocol::frame::coding::CloseCode::Normal,
         reason: Utf8Bytes::from_static("Closing Connection"),
     }));
-    let (tx, rx) = oneshot::channel::<Result<(), CloseReason>>();
-    // A close while one is under way waits for the same end.
-    let result = match enqueue(sender, end_slot, close, Some(tx)).await {
-        Ok(Enqueued::Queued) => confirmed(sender, end_slot, rx).await,
-        Ok(Enqueued::CloseUnderWay) => ended(sender, end_slot).await,
+    let result = match enqueue(sender, end_slot, close, None).await {
+        Ok(Enqueued::Queued | Enqueued::CloseUnderWay) => ended(sender, end_slot).await,
         Err(reason) => Err(reason),
     };
     match result {
@@ -740,8 +743,9 @@ pub(crate) enum Ending {
 }
 
 impl Ending {
-    /// Why it ends the connection. A close this side began becomes
-    /// [`CloseReason::Local`] in [`final_reason`].
+    /// Why it ends the connection. Once this side's Close has gone out,
+    /// [`final_reason`] makes the peer's Close [`CloseReason::Local`] and
+    /// anything else [`CloseReason::CloseUnanswered`].
     pub(crate) fn reason(self, bounds: EndBounds) -> CloseReason {
         match self {
             Self::Close(frame) => CloseReason::Peer { frame },
@@ -1125,7 +1129,7 @@ pub(crate) async fn socket_loop_split(
                 },
                 // Every handle is gone after this side's Close: no one is left
                 // to see the reply, so stop waiting for it.
-                () = reader.sender.closed(), if senders_gone => LoopState::ended(CloseReason::Local),
+                () = reader.sender.closed(), if senders_gone => LoopState::ended(phase.unanswered()),
                 incoming = reader.stream.next(), if reading => {
                     reader.inbound(incoming, &mut sink, in_flight, *phase).await
                 },
@@ -1149,7 +1153,7 @@ pub(crate) async fn socket_loop_split(
                     // backpressure or behind a blocked write: a consumer that
                     // never makes room, or a peer that never reads, would
                     // otherwise park the loop for good.
-                    Due::CloseUnanswered => LoopState::ended(CloseReason::Local),
+                    Due::CloseUnanswered => LoopState::ended(phase.unanswered()),
                     Due::EndStalled => LoopState::ended(
                         reader
                             .take_ending()
@@ -1263,7 +1267,7 @@ async fn finish_write(
 /// knows this side has closed and sends nothing after it: no Pong, and no
 /// second Close to answer the peer's. A payload too short for a code carries
 /// none, and a reason that is not UTF-8 is replaced lossily.
-fn close_message(message: Message) -> Message {
+pub(crate) fn close_message(message: Message) -> Message {
     match message {
         Message::Frame(frame) if frame.header().opcode == OpCode::Control(Control::Close) => {
             let payload = frame.into_payload();
@@ -1289,14 +1293,14 @@ pub(crate) fn is_close(message: &Message) -> bool {
     }
 }
 
-/// A close whose Close went out ends as this side's, however the wait for the
-/// reply ended. Before its Close goes out, whatever ends the connection first
-/// is the reason.
+/// A close whose Close went out ends [`CloseReason::Local`] when the peer
+/// answers, and unanswered however else the wait for the reply ended. Before
+/// its Close goes out, whatever ends the connection first is the reason.
 fn final_reason(reason: CloseReason, phase: ClosePhase) -> CloseReason {
-    if phase.sent() {
-        CloseReason::Local
-    } else {
-        reason
+    match reason {
+        CloseReason::Peer { .. } if phase.sent() => CloseReason::Local,
+        _ if phase.sent() => phase.unanswered(),
+        reason => reason,
     }
 }
 
@@ -1547,6 +1551,9 @@ mod tests {
         assert!(CloseReason::Peer { frame: None }.is_graceful());
         assert!(!CloseReason::KeepaliveTimeout.is_graceful());
         assert!(!CloseReason::Dropped.is_graceful());
+        for sent in [true, false] {
+            assert!(!CloseReason::CloseUnanswered { sent }.is_graceful());
+        }
     }
 
     #[test]
