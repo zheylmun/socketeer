@@ -1,9 +1,9 @@
 use bytes::Bytes;
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::{Message, Utf8Bytes, client::IntoClientRequest, http};
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http};
 use url::Url;
 
-use crate::Error;
+use crate::{DataMessage, Error};
 
 /// Configuration options for a WebSocket connection.
 ///
@@ -36,13 +36,13 @@ pub struct ConnectOptions {
 /// # Examples
 ///
 /// ```
-/// use socketeer::{ConnectOptions, Keepalive, KeepaliveMessage};
+/// use socketeer::{ConnectOptions, DataMessage, Keepalive};
 /// use std::time::Duration;
 ///
 /// let options = ConnectOptions::builder()
 ///     .keepalive(
 ///         Keepalive::every(Duration::from_secs(10))
-///             .message(KeepaliveMessage::Text("tic".into()))
+///             .message(DataMessage::text("tic").into())
 ///             .timeout(Duration::from_secs(30)),
 ///     )
 ///     .build();
@@ -173,10 +173,14 @@ pub enum KeepaliveMessage {
     /// An empty WebSocket Ping, which the peer answers with a Pong; what
     /// [`Keepalive::every`] sends unless [`Keepalive::message`] replaces it.
     Ping,
-    /// A text frame.
-    Text(Utf8Bytes),
-    /// A binary frame.
-    Binary(Bytes),
+    /// A data frame, Text or Binary.
+    Data(DataMessage),
+}
+
+impl From<DataMessage> for KeepaliveMessage {
+    fn from(message: DataMessage) -> Self {
+        Self::Data(message)
+    }
 }
 
 impl KeepaliveMessage {
@@ -184,8 +188,7 @@ impl KeepaliveMessage {
     pub(crate) fn to_message(&self) -> Message {
         match self {
             Self::Ping => Message::Ping(Bytes::new()),
-            Self::Text(text) => Message::Text(text.clone()),
-            Self::Binary(payload) => Message::Binary(payload.clone()),
+            Self::Data(message) => Message::from(message.clone()),
         }
     }
 }
@@ -303,9 +306,17 @@ mod tests {
     }
 
     #[test]
+    fn a_data_message_is_sent_as_the_keepalive_frame() {
+        let message: KeepaliveMessage = DataMessage::text("tic").into();
+        assert_eq!(message.to_message(), Message::text("tic"));
+        let message = KeepaliveMessage::from(DataMessage::binary(vec![1u8]));
+        assert_eq!(message.to_message(), Message::binary(vec![1u8]));
+    }
+
+    #[test]
     fn builder_sets_each_field() {
         let keepalive = Keepalive::every(Duration::from_secs(1))
-            .message(KeepaliveMessage::Text("ping".into()))
+            .message(KeepaliveMessage::from(DataMessage::text("ping")))
             .timeout(Duration::from_secs(10));
         let opts = ConnectOptions::builder()
             .keepalive(keepalive)
@@ -314,7 +325,10 @@ mod tests {
         assert_eq!(opts.extra_headers.get("x-test").unwrap(), "v");
         let keepalive = opts.keepalive.unwrap();
         assert_eq!(keepalive.interval, Duration::from_secs(1));
-        assert_eq!(keepalive.message, KeepaliveMessage::Text("ping".into()));
+        assert_eq!(
+            keepalive.message,
+            KeepaliveMessage::from(DataMessage::text("ping"))
+        );
         assert_eq!(keepalive.timeout, Some(Duration::from_secs(10)));
         let opts = ConnectOptions::builder().no_keepalive().build();
         assert_eq!(opts.keepalive, None);

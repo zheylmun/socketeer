@@ -58,7 +58,7 @@ impl<C: Codec> SocketeerTx<C> {
     /// - [`SendError::Closing`] at once, once this side began closing
     pub async fn send(&self, message: C::Tx) -> Result<(), SendError> {
         let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
-        Ok(self.send_raw(encoded).await?)
+        Ok(self.send_raw(encoded.into()).await?)
     }
 
     /// Send a raw [`Message`], awaiting confirmation, as
@@ -82,7 +82,7 @@ impl<C: Codec> SocketeerTx<C> {
     /// - [`SendError::Closing`] at once, once this side began closing
     pub async fn send_unconfirmed(&self, message: C::Tx) -> Result<(), SendError> {
         let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
-        Ok(self.send_raw_unconfirmed(encoded).await?)
+        Ok(self.send_raw_unconfirmed(encoded.into()).await?)
     }
 
     /// Send a raw [`Message`] fire-and-forget. See [`Self::send_unconfirmed`].

@@ -160,7 +160,7 @@ pub(crate) fn encode_open<C: Codec, E>(
     open: Result<(), E>,
     codec: &C,
     value: &C::Tx,
-) -> Result<Message, SendError>
+) -> Result<DataMessage, SendError>
 where
     SendError: From<E>,
 {

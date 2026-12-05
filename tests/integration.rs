@@ -13,8 +13,8 @@ use futures::{FutureExt, SinkExt, StreamExt};
 use socketeer::{
     CLOSE_REPLY_TIMEOUT, CloseReason, Codec, ConnectOptions, ConnectionHandler, DataMessage,
     DecodeError, EchoControlMessage, EncodeError, Error, HandshakeContext, JsonCodec, Keepalive,
-    KeepaliveMessage, NoopHandler, RawCodec, RecvError, SendError, SendRawError, Socketeer,
-    auth_echo_server, echo_server, get_mock_address,
+    NoopHandler, RawCodec, RecvError, SendError, SendRawError, Socketeer, auth_echo_server,
+    echo_server, get_mock_address,
 };
 
 mod support;
@@ -183,12 +183,9 @@ async fn test_raw_codec_message_roundtrip() {
         .await
         .unwrap();
     let raw_text = r#"{"Message":"raw hello"}"#;
-    socketeer
-        .send(Message::Text(raw_text.into()))
-        .await
-        .unwrap();
+    socketeer.send(DataMessage::text(raw_text)).await.unwrap();
     let received = socketeer.next_message().await.unwrap();
-    assert_eq!(received, DataMessage::Text(raw_text.into()));
+    assert_eq!(received, DataMessage::text(raw_text));
 }
 
 #[tokio::test]
@@ -222,7 +219,7 @@ async fn test_handler_on_connected() {
 
     impl<C: Codec> ConnectionHandler<C> for TestAuthHandler {
         async fn on_connected(&mut self, ctx: &mut HandshakeContext<'_, C>) -> Result<(), Error> {
-            ctx.send_text(r#"{"action":"auth","token":"test-token"}"#)
+            ctx.send_raw(Message::text(r#"{"action":"auth","token":"test-token"}"#))
                 .await?;
             let text = ctx.recv_text().await?;
             let response: AuthResponse = serde_json::from_str(&text).unwrap();
@@ -268,7 +265,7 @@ async fn test_handler_reconnect() {
 
     impl<C: Codec> ConnectionHandler<C> for ReconnectHandler {
         async fn on_connected(&mut self, ctx: &mut HandshakeContext<'_, C>) -> Result<(), Error> {
-            ctx.send_text(r#"{"action":"auth","token":"test-token"}"#)
+            ctx.send_raw(Message::text(r#"{"action":"auth","token":"test-token"}"#))
                 .await?;
             let _response = ctx.recv_text().await?;
             let mut count = self.connected_count.lock().await;
@@ -343,7 +340,7 @@ async fn test_msgpack_send_receive() {
 #[tokio::test]
 async fn test_handler_uses_codec_driven_send_recv() {
     // Exercises HandshakeContext::send / recv (the codec-driven path).
-    // Other handler tests only cover the raw send_text / recv_text helpers.
+    // Other handler tests only cover the raw send_raw / recv_text helpers.
     struct TypedHandshakeHandler;
 
     impl ConnectionHandler<EchoJson> for TypedHandshakeHandler {
@@ -389,7 +386,7 @@ async fn test_handshake_recv_close_with_raw_codec() {
             ctx: &mut HandshakeContext<'_, RawCodec>,
         ) -> Result<(), Error> {
             // Ask the echo server to close (JSON unit-variant for EchoControlMessage::Close).
-            ctx.send(&Message::Text(r#""Close""#.into())).await?;
+            ctx.send(&DataMessage::text(r#""Close""#)).await?;
             let err = ctx.recv().await.unwrap_err();
             assert!(matches!(err, RecvError::Closed { .. }));
             Ok(())
@@ -433,7 +430,7 @@ async fn test_handshake_close_fails_connect_with_its_reason() {
             let read = ctx.recv_raw().await.map(drop);
             for later in [
                 read,
-                ctx.send_text("auth").await,
+                ctx.send_raw(Message::text("auth")).await,
                 ctx.recv_raw().await.map(drop),
             ] {
                 assert!(
@@ -451,7 +448,7 @@ async fn test_handshake_close_fails_connect_with_its_reason() {
             &mut self,
             ctx: &mut HandshakeContext<'_, RawCodec>,
         ) -> Result<(), Error> {
-            Ok(ctx.send(&Message::Close(None)).await?)
+            Ok(ctx.send_raw(Message::Close(None)).await?)
         }
     }
 
@@ -513,7 +510,7 @@ async fn test_handshake_close_unanswered_fails_connect_unanswered() {
             &mut self,
             ctx: &mut HandshakeContext<'_, RawCodec>,
         ) -> Result<(), Error> {
-            Ok(ctx.send(&Message::Close(None)).await?)
+            Ok(ctx.send_raw(Message::Close(None)).await?)
         }
     }
     let server_address = get_mock_address(support::never_reads).await;
@@ -551,7 +548,7 @@ async fn test_handshake_recv_text_reports_peer_close() {
             &mut self,
             ctx: &mut HandshakeContext<'_, RawCodec>,
         ) -> Result<(), Error> {
-            ctx.send(&Message::Text(r#""Close""#.into())).await?;
+            ctx.send(&DataMessage::text(r#""Close""#)).await?;
             Ok(ctx.recv_text().await.map(drop)?)
         }
     }
@@ -603,7 +600,7 @@ async fn test_auth_handler_bad_token() {
 
     impl<C: Codec> ConnectionHandler<C> for BadTokenHandler {
         async fn on_connected(&mut self, ctx: &mut HandshakeContext<'_, C>) -> Result<(), Error> {
-            ctx.send_text(r#"{"action":"auth","token":"WRONG"}"#)
+            ctx.send_raw(Message::text(r#"{"action":"auth","token":"WRONG"}"#))
                 .await?;
             let resp = ctx.recv_text().await?;
             assert!(resp.contains("error"));
@@ -685,14 +682,14 @@ async fn test_send_raw_next_raw_message() {
         .await
         .unwrap();
     let frame = socketeer.next_raw_message().await.unwrap();
-    assert_eq!(frame, DataMessage::Text(raw_text.into()));
+    assert_eq!(frame, DataMessage::text(raw_text));
     socketeer.close().await.unwrap();
 }
 
 #[cfg(feature = "msgpack")]
 #[tokio::test]
-async fn test_handshake_send_binary_recv_raw() {
-    // Cover HandshakeContext::send_binary by sending a pre-encoded
+async fn test_handshake_send_raw_binary_recv_raw() {
+    // Cover HandshakeContext::send_raw with a Binary by sending a pre-encoded
     // msgpack frame from on_connected and reading the binary echo back
     // via recv_raw.
     struct BinaryHandshake;
@@ -706,7 +703,7 @@ async fn test_handshake_send_binary_recv_raw() {
         ) -> Result<(), Error> {
             let payload =
                 rmp_serde::to_vec_named(&EchoControlMessage::Message("binary".into())).unwrap();
-            ctx.send_binary(payload).await?;
+            ctx.send_raw(Message::binary(payload)).await?;
             let echo = ctx.recv_raw().await?;
             assert!(matches!(echo, DataMessage::Binary(_)));
             Ok(())
@@ -742,7 +739,7 @@ async fn test_handshake_recv_text_rejects_binary() {
             let payload =
                 rmp_serde::to_vec_named(&EchoControlMessage::Message("hi".into())).unwrap();
             let payload_sent = payload.clone();
-            ctx.send_binary(payload).await?;
+            ctx.send_raw(Message::binary(payload)).await?;
             // recv_text must reject the echoed Binary frame, handing it back.
             let err = ctx.recv_text().await.unwrap_err();
             assert!(
@@ -1133,7 +1130,7 @@ async fn test_binary_custom_keepalive() {
     let options = ConnectOptions::builder()
         .keepalive(
             Keepalive::every(Duration::from_millis(100))
-                .message(KeepaliveMessage::Binary(Bytes::from_static(b"keepalive"))),
+                .message(DataMessage::binary(Bytes::from_static(b"keepalive")).into()),
         )
         .build();
     let mut socketeer: Socketeer<EchoJson> =
@@ -1663,7 +1660,7 @@ async fn test_frames_received_before_the_end_are_delivered_first() {
     .expect("the connection did not end");
     assert_eq!(
         socketeer.next_raw_message().await.unwrap(),
-        DataMessage::Text("buffered".into())
+        DataMessage::text("buffered")
     );
     let end = socketeer.next_raw_message().await;
     assert!(matches!(end, Err(CloseReason::Peer { .. })), "got {end:?}");
@@ -2029,9 +2026,7 @@ async fn test_keepalive_timeout_kept_by_custom_keepalive_reply() {
     let options = ConnectOptions::builder()
         .keepalive(
             Keepalive::every(KEEPALIVE)
-                .message(KeepaliveMessage::Text(
-                    serde_json::to_string(&keepalive).unwrap().into(),
-                ))
+                .message(DataMessage::text(serde_json::to_string(&keepalive).unwrap()).into())
                 .timeout(KEEPALIVE_TIMEOUT),
         )
         .build();
@@ -2056,7 +2051,7 @@ async fn test_keepalive_timeout_kept_by_a_peer_that_ignores_the_custom_keepalive
     let options = ConnectOptions::builder()
         .keepalive(
             Keepalive::every(KEEPALIVE)
-                .message(KeepaliveMessage::Text("tic".into()))
+                .message(DataMessage::text("tic").into())
                 .timeout(KEEPALIVE_TIMEOUT),
         )
         .build();
@@ -3057,7 +3052,7 @@ async fn test_failed_handshake_send_fails_connect() {
         ) -> Result<(), Error> {
             // Let the peer's reset land, then send more than it can buffer.
             sleep(Duration::from_millis(100)).await;
-            let sent = ctx.send_binary(vec![0u8; 4 << 20]).await;
+            let sent = ctx.send_raw(Message::binary(vec![0u8; 4 << 20])).await;
             *self.0.lock().unwrap() = Some(format!("{sent:?}"));
             Ok(())
         }
@@ -3136,7 +3131,7 @@ async fn test_a_cancelled_handshake_read_keeps_the_peers_close() {
             // Fill the send buffer, so the reply to the peer's Close stalls.
             while timeout(
                 Duration::from_millis(100),
-                ctx.send_binary(vec![0u8; 1 << 20]),
+                ctx.send_raw(Message::binary(vec![0u8; 1 << 20])),
             )
             .await
             .is_ok()
@@ -3909,7 +3904,7 @@ async fn test_handshake_answers_the_peers_close_within_the_reply_bound() {
         ) -> Result<(), Error> {
             while timeout(
                 Duration::from_millis(100),
-                ctx.send_binary(vec![0u8; 1 << 20]),
+                ctx.send_raw(Message::binary(vec![0u8; 1 << 20])),
             )
             .await
             .is_ok()
@@ -4468,7 +4463,7 @@ impl ConnectionHandler<RawCodec> for RawFrameCloseInHandshake {
         &mut self,
         ctx: &mut HandshakeContext<'_, RawCodec>,
     ) -> Result<(), Error> {
-        Ok(ctx.send(&raw_frame_close()).await?)
+        Ok(ctx.send_raw(raw_frame_close()).await?)
     }
 }
 

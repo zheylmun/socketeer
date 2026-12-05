@@ -70,8 +70,7 @@ pub const CLOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `C`: A [`Codec`] that defines the connection's `Tx` and `Rx` types and how
 ///   they map to WebSocket frames. Use [`JsonCodec`] for the common case,
 ///   [`MsgPackCodec`] (behind the `msgpack` feature) for `MessagePack`, or
-///   [`RawCodec`] to send any [`Message`] and receive each [`DataMessage`]
-///   as it is.
+///   [`RawCodec`] to send and receive each [`DataMessage`] as it is.
 /// - `Handler`: A [`ConnectionHandler`] for lifecycle hooks (auth, subscriptions).
 ///   Defaults to [`NoopHandler`] for the simple case.
 /// - `CHANNEL_SIZE`: Capacity of the internal mpsc channels between the
@@ -309,7 +308,7 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip(self, message)))]
     pub async fn send(&self, message: C::Tx) -> Result<(), SendError> {
         let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
-        Ok(self.send_raw(encoded).await?)
+        Ok(self.send_raw(encoded.into()).await?)
     }
 
     /// Receive the next [`DataMessage`] from the WebSocket connection without
