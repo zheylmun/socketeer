@@ -2,6 +2,67 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.0] - 2026-12-05
+
+### Features
+
+- [**breaking**] Upgrade to tokio-tungstenite 0.30([1bc18a8](https://github.com/zheylmun/socketeer/commit/1bc18a8bd8117ec875ed5e0df88852fb1cc98ded))
+- [**breaking**] Report why a connection ended with CloseReason([dbc6d32](https://github.com/zheylmun/socketeer/commit/dbc6d3202a8ee88f62dd7be9ffd8ed816a6fe6fe))
+- [**breaking**] Configure keepalives with a Keepalive value([009ab54](https://github.com/zheylmun/socketeer/commit/009ab54092fa5ec62ad0ab6b9da27d69dd0cbb1d))
+- Detect half-open links with a keepalive timeout([678755c](https://github.com/zheylmun/socketeer/commit/678755c4b01a23ffc285c74c932ef0d987c9831d))
+- Refuse sends after this side's close([6f6ce6e](https://github.com/zheylmun/socketeer/commit/6f6ce6ec1f0691a4624b05d36f8d957573bfc5d3))
+- [**breaking**] Drive the socket loop from one select!, and bound every close([2d6813d](https://github.com/zheylmun/socketeer/commit/2d6813d3844b3ce98a4001cd4fb0edccf5a86755))
+- [**breaking**] Report a close the peer leaves unanswered, and return every close at its end([bff7b08](https://github.com/zheylmun/socketeer/commit/bff7b089ace36a32e021dcffe92ba7b09eb4d3f9))
+- Close with a Close frame of your own, waiting for the answer([f839e1e](https://github.com/zheylmun/socketeer/commit/f839e1e3d14161600bdf917c7cd00394548b706c))
+- [**breaking**] Carry the peer's answer on CloseReason::Local([a498fcb](https://github.com/zheylmun/socketeer/commit/a498fcbf78336e92bd7a2b5cc5d350686053f24b))
+- [**breaking**] Return data messages from raw receives and hand them to decode([e4f6f03](https://github.com/zheylmun/socketeer/commit/e4f6f03423d30f95125db2587ec95447f7def956))
+- [**breaking**] Give codecs errors of their own([346cc67](https://github.com/zheylmun/socketeer/commit/346cc671b09863f42d1aea3bf5532571cd8c5779))
+- [**breaking**] Return SendError and RecvError from typed sends and receives([bd49334](https://github.com/zheylmun/socketeer/commit/bd493341bce85bfbf3b131ff73b8166ea8bbf09f))
+- [**breaking**] Refuse sends during this side's close with an error of their own([02f45f1](https://github.com/zheylmun/socketeer/commit/02f45f10226b113673f8f1726bcd3f25a367474c))
+- [**breaking**] Encode only data messages, and send control frames raw([2bb05d0](https://github.com/zheylmun/socketeer/commit/2bb05d08dad29286f48620e55dbc618e815aadb9))
+- [**breaking**] Tell on_disconnected how the old connection ended([3dcc962](https://github.com/zheylmun/socketeer/commit/3dcc96219c265d1023715046a2814c296d522d08))
+- [**breaking**] Rename on_disconnected to on_reconnecting([7c3c32c](https://github.com/zheylmun/socketeer/commit/7c3c32c6ea9ef5db8fee9770e224df25ef4e904c))
+
+### Bug Fixes
+
+- Name the URL in Error::UrlParse's message([7f0061e](https://github.com/zheylmun/socketeer/commit/7f0061e82390c7637fbca9c4b5469421caa7b957))
+- Keep reading during every blocked write([d85d1e4](https://github.com/zheylmun/socketeer/commit/d85d1e446870d2ffd581795020b590e945effb67))
+- Answer a Ping with a Pong echoing its payload([f8cc922](https://github.com/zheylmun/socketeer/commit/f8cc9220ce45b29c2649fc7f846845ef565c868c))
+- Let go of the old connection before reconnecting([e9c6a0b](https://github.com/zheylmun/socketeer/commit/e9c6a0b9c6ada1058fa865f4b0398488ca75c77e))
+- Require tracing for the echo_chat example([105f1a6](https://github.com/zheylmun/socketeer/commit/105f1a6fb28e79a6739c844569868c066d4992b6))
+
+### Refactor
+
+- [**breaking**] Export WebSocketStreamType only with mocking([3a72244](https://github.com/zheylmun/socketeer/commit/3a722445763b149f40c502cb4c7bf8cd8e67243c))
+- Share inbound classification and encode-on-open with the handshake([c18be7e](https://github.com/zheylmun/socketeer/commit/c18be7e0de8004a2ec849102b747aaa3136b344d))
+
+### Documentation
+
+- Name MsgPackCodec without a link where it may not exist([04ccec9](https://github.com/zheylmun/socketeer/commit/04ccec96768c46ffb87f24ddc884ec7c1c4b66ea))
+- Add a guide for upgrading from 0.5 to 0.6([11b16f1](https://github.com/zheylmun/socketeer/commit/11b16f13f4541bacb7ae6e9a1c531b825aefcc90))
+- Say on_disconnected may hear any CloseReason([0972109](https://github.com/zheylmun/socketeer/commit/0972109b1c49bbf1cf2a115a5bbc04a7baf876b6))
+- Link MsgPackCodec whether or not msgpack is enabled([7d95b04](https://github.com/zheylmun/socketeer/commit/7d95b048cf65e466eb110a9ef366f8b761583f7b))
+- Point version-specific links at this release([0b72f7a](https://github.com/zheylmun/socketeer/commit/0b72f7a1f0a6e7bd9bf37ffe3863ff0b5f7ecd30))
+- Describe on_disconnected's reason under # Arguments([722c225](https://github.com/zheylmun/socketeer/commit/722c2255eea5330cf449b407126d7de31af5723d))
+- Say on_disconnected's reason is the one close ends with([e3719a6](https://github.com/zheylmun/socketeer/commit/e3719a611d51c423c965515d01d314490ea46721))
+- Drop two 0.5 claims from the upgrade guide that 0.5 never had([2b433c6](https://github.com/zheylmun/socketeer/commit/2b433c653dfb0b6cfb8a44300f46f449749a4b95))
+- Correct the upgrade guide on unanswered closes, close_with and zero intervals([6aab712](https://github.com/zheylmun/socketeer/commit/6aab71291aa87c76bbcf12c5a7229fb73deb1707))
+
+### Testing
+
+- Satisfy clippy::assert_is_empty on Rust 1.100([de56c3b](https://github.com/zheylmun/socketeer/commit/de56c3b2f7ebd0874f4ab02d10cdfcf997e92b97))
+- Compile ticking_slow_reader only where its test runs([f5879d7](https://github.com/zheylmun/socketeer/commit/f5879d7d7df7fe492bf55a0fa0b518e7e32de1fa))
+- Drop the review probe's stale note on the unanswered-close test([a2441ef](https://github.com/zheylmun/socketeer/commit/a2441ef3c9c89da056c91d5aaf4f45430edf9dcd))
+- Read the reconnect handler's log once per check([2f85f70](https://github.com/zheylmun/socketeer/commit/2f85f7049febec855fb1a3825a1948efbaad9327))
+
+### Miscellaneous Tasks
+
+- Declare rust-version 1.88([9e75234](https://github.com/zheylmun/socketeer/commit/9e752342f0ada94ba959d0e22712d6e64be799e1))
+- Run the full test suite, not only doctests, in the test job([b676313](https://github.com/zheylmun/socketeer/commit/b676313449307ab3947ec45df87c901c72fa0e52))
+- Run the test job on macOS as well as Linux([88e8a3f](https://github.com/zheylmun/socketeer/commit/88e8a3f51b7f205756623788092b2f92a00a6e40))
+- Report one Run Tests check across the test matrix([2c1dafa](https://github.com/zheylmun/socketeer/commit/2c1dafa033a5db4ac0bdd4aaf2d1a2fd94bb2e7a))
+- Leave the unreleased CloseReason::Closing commit out of the changelog([c85da6b](https://github.com/zheylmun/socketeer/commit/c85da6b2eec19c5c67d648bf5024b97bbf5f3ffe))
+
 ## [0.5.0] - 2026-06-30
 
 ### Features
