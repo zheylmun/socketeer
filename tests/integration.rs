@@ -260,7 +260,7 @@ async fn test_handler_reconnect() {
 
     struct ReconnectHandler {
         connected_count: Arc<Mutex<u32>>,
-        disconnected_count: Arc<Mutex<u32>>,
+        disconnected: Arc<Mutex<Vec<CloseReason>>>,
     }
 
     impl<C: Codec> ConnectionHandler<C> for ReconnectHandler {
@@ -273,17 +273,16 @@ async fn test_handler_reconnect() {
             Ok(())
         }
 
-        async fn on_disconnected(&mut self) {
-            let mut count = self.disconnected_count.lock().await;
-            *count += 1;
+        async fn on_disconnected(&mut self, reason: CloseReason) {
+            self.disconnected.lock().await.push(reason);
         }
     }
 
     let connected_count = Arc::new(Mutex::new(0u32));
-    let disconnected_count = Arc::new(Mutex::new(0u32));
+    let disconnected = Arc::new(Mutex::new(Vec::new()));
     let handler = ReconnectHandler {
         connected_count: connected_count.clone(),
-        disconnected_count: disconnected_count.clone(),
+        disconnected: disconnected.clone(),
     };
 
     let server_address = get_mock_address(auth_echo_server).await;
@@ -297,7 +296,7 @@ async fn test_handler_reconnect() {
     .unwrap();
 
     assert_eq!(*connected_count.lock().await, 1);
-    assert_eq!(*disconnected_count.lock().await, 0);
+    assert!(disconnected.lock().await.is_empty());
 
     // Send a message to verify connection works
     let message = EchoControlMessage::Message("before reconnect".to_string());
@@ -305,11 +304,19 @@ async fn test_handler_reconnect() {
     let received = socketeer.next_message().await.unwrap();
     assert_eq!(message, received);
 
-    // Reconnect — handler should fire again
+    // Reconnect — handler should fire again, told that the old connection
+    // ended when the peer answered reconnect's Close.
     socketeer = socketeer.reconnect().await.unwrap();
 
     assert_eq!(*connected_count.lock().await, 2);
-    assert_eq!(*disconnected_count.lock().await, 1);
+    assert!(
+        matches!(
+            disconnected.lock().await.as_slice(),
+            [CloseReason::Local { .. }]
+        ),
+        "got {:?}",
+        disconnected.lock().await
+    );
 
     // Verify connection still works after reconnect
     let message = EchoControlMessage::Message("after reconnect".to_string());
@@ -317,7 +324,20 @@ async fn test_handler_reconnect() {
     let received = socketeer.next_message().await.unwrap();
     assert_eq!(message, received);
 
-    socketeer.close().await.unwrap();
+    // A connection the peer already closed reports the peer's Close, before
+    // reconnecting (which fails here: the mock server stops listening once
+    // it has closed).
+    socketeer.send(EchoControlMessage::Close).await.unwrap();
+    assert!(socketeer.next_message().await.is_err());
+    assert!(socketeer.reconnect().await.is_err());
+    assert!(
+        matches!(
+            disconnected.lock().await.as_slice(),
+            [CloseReason::Local { .. }, CloseReason::Peer { .. }]
+        ),
+        "got {:?}",
+        disconnected.lock().await
+    );
 }
 
 #[cfg(feature = "msgpack")]

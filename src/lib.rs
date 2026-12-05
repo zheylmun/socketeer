@@ -349,11 +349,11 @@ where
     /// but will not return an error if the connection is already closed,
     /// as its intended use is to re-establish a failed connection.
     ///
-    /// The handler's [`ConnectionHandler::on_disconnected`] is called before closing,
-    /// and [`ConnectionHandler::on_connected`] is called after reconnecting.
     /// The old connection is closed as [`Self::close`] closes it, and let go
     /// of before connecting again; inbound frames not yet read are
-    /// discarded.
+    /// discarded. The handler's [`ConnectionHandler::on_disconnected`] is
+    /// then called with how it ended, and [`ConnectionHandler::on_connected`]
+    /// after reconnecting.
     /// The keepalive timeout does not bound reconnecting; see
     /// [`Keepalive::timeout`].
     ///
@@ -367,7 +367,6 @@ where
         let mut handler = self.handler;
         #[cfg(feature = "tracing")]
         info!("Reconnecting");
-        handler.on_disconnected().await;
         // Close the old connection and let go of it, but don't fail if it
         // has already ended.
         match shut_down(
@@ -386,6 +385,7 @@ where
                 debug!("Socket loop already stopped during reconnect: {}", e);
             }
         }
+        handler.on_disconnected(self.end_slot.ended_reason()).await;
         Self::connect_with_codec(&url, options, codec, handler).await
     }
 
