@@ -46,7 +46,7 @@ async fn main() {
 
 ### `MessagePack`
 
-Enable the `msgpack` feature and use [`MsgPackCodec`] in place of [`JsonCodec`]:
+Enable the `msgpack` feature and use `MsgPackCodec` in place of [`JsonCodec`]:
 
 ```rust no_run
 # #[cfg(feature = "msgpack")]

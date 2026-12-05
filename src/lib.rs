@@ -69,7 +69,7 @@ pub const CLOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// - `C`: A [`Codec`] that defines the connection's `Tx` and `Rx` types and how
 ///   they map to WebSocket frames. Use [`JsonCodec`] for the common case,
-///   [`MsgPackCodec`] (behind the `msgpack` feature) for `MessagePack`, or
+///   `MsgPackCodec` (behind the `msgpack` feature) for `MessagePack`, or
 ///   [`RawCodec`] to send and receive each [`DataMessage`] as it is.
 /// - `Handler`: A [`ConnectionHandler`] for lifecycle hooks (auth, subscriptions).
 ///   Defaults to [`NoopHandler`] for the simple case.
