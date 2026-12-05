@@ -149,6 +149,7 @@ pub async fn burst_then_silent_server(ws: WebSocketStreamType) -> Result<bool, t
 ///
 /// # Errors
 /// Never; the signature matches [`socketeer::get_mock_address`].
+#[cfg(not(target_os = "linux"))]
 pub async fn ticking_slow_reader(ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
     let (mut sink, mut stream) = ws.split();
     tokio::spawn(async move {
