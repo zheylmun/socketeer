@@ -1,10 +1,8 @@
-use std::sync::Arc;
-
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::socket_loop::{SocketSink, SocketStream};
+use crate::socket_loop::{EndBounds, SocketSink, SocketStream, answer_close};
 use crate::{CloseReason, Codec, Error};
 
 /// Context available during the WebSocket handshake phase.
@@ -20,13 +18,19 @@ use crate::{CloseReason, Codec, Error};
 ///
 /// The connection can end during the handshake: the peer's Close
 /// ([`CloseReason::Peer`]), a Close sent from here ([`CloseReason::Local`]),
-/// or a failed read or send ([`CloseReason::Socket`]). The context records the
+/// or a failed read or send ([`CloseReason::Socket`], or
+/// [`CloseReason::KeepaliveTimeout`] when the kernel's bound under
+/// [`Keepalive::timeout`](crate::Keepalive::timeout) failed it). The peer's
+/// Close is answered within the same bound as once connected (see
+/// [`CLOSE_REPLY_TIMEOUT`](crate::CLOSE_REPLY_TIMEOUT)). The context records the
 /// first of these, every later call returns it, and connecting fails with it
 /// even when [`ConnectionHandler::on_connected`] returns `Ok`.
 pub struct HandshakeContext<'a, C: Codec> {
     sink: &'a mut SocketSink,
     stream: &'a mut SocketStream,
     codec: &'a C,
+    /// The connection's reply bound, and what a socket time-out means.
+    bounds: EndBounds,
     /// Why the connection ended during the handshake, once it has.
     ended: Option<CloseReason>,
 }
@@ -36,11 +40,13 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
         sink: &'a mut SocketSink,
         stream: &'a mut SocketStream,
         codec: &'a C,
+        bounds: EndBounds,
     ) -> Self {
         Self {
             sink,
             stream,
             codec,
+            bounds,
             ended: None,
         }
     }
@@ -73,7 +79,7 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
         self.check_ended()?;
         let close = crate::socket_loop::is_close(&message);
         if let Err(error) = self.sink.send(message).await {
-            return Err(self.end(CloseReason::Socket(Arc::new(error))));
+            return Err(self.end(self.bounds.socket_failed(error)));
         }
         if close {
             self.ended = Some(CloseReason::Local);
@@ -143,7 +149,7 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
             self.check_ended()?;
             let message = match self.stream.next().await {
                 Some(Ok(message)) => message,
-                Some(Err(error)) => return Err(self.end(CloseReason::Socket(Arc::new(error)))),
+                Some(Err(error)) => return Err(self.end(self.bounds.socket_failed(error))),
                 None => return Err(self.end(CloseReason::Peer { frame: None })),
             };
             match message {
@@ -153,8 +159,10 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
                     // waiting on the reply still finds the end.
                     let reason = self.end(CloseReason::Peer { frame });
                     // Answer it, as the socket loop does, so the peer sees a
-                    // closing handshake rather than a dropped connection.
-                    let _ = self.sink.close().await;
+                    // closing handshake rather than a dropped connection,
+                    // within the bound, so a peer that stops reading cannot
+                    // hold the handshake.
+                    answer_close(self.sink, self.bounds.reply_by()).await;
                     return Err(reason);
                 }
                 other => return Ok(other),

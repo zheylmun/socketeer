@@ -27,13 +27,14 @@ pub use split::{ReuniteError, SocketeerRx, SocketeerTx};
 pub use tokio_tungstenite::tungstenite::{self, Message, http};
 
 use socket_loop::{
-    EndSlot, Inbound, LoopChannels, TxChannelPayload, poll_recv_raw, recv_raw, send_close,
-    send_confirmed, socket_loop_split,
+    EndBounds, EndSlot, Inbound, LoopChannels, TxChannelPayload, poll_recv_raw, recv_raw,
+    send_close, send_confirmed, socket_loop_split,
 };
 
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use tokio::sync::mpsc;
@@ -41,6 +42,16 @@ use tokio::sync::mpsc;
 #[cfg(feature = "tracing")]
 use tracing::{debug, info, instrument};
 use url::Url;
+
+/// The reply bound when no keepalive timeout sets it. The reply bound is how
+/// long a close this side began waits for the peer's reply to its Close, and
+/// how long the peer's Close waits for this side's answer to go out, during
+/// the handshake and after: the [`Keepalive::timeout`] when one is set,
+/// otherwise the larger of the [`Keepalive::every`] interval and this, or
+/// this alone without keepalives. An interval or timeout too large to fall
+/// due from when the wait begins counts as absent here, so the bound is
+/// always reached.
+pub const CLOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A WebSocket client that manages the connection to a WebSocket server.
 /// The client can send and receive messages, and will transparently handle protocol messages.
@@ -158,15 +169,17 @@ where
         })?;
 
         let request = options.build_request(&url)?;
-        #[allow(unused_variables)]
-        let (socket, response, last_heard) =
-            stamped::connect(request).await.map_err(Error::Connect)?;
+        let bounds = EndBounds::of(options.keepalive.as_ref());
+        #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+        let (socket, response, last_heard) = stamped::connect(request, bounds.kernel)
+            .await
+            .map_err(Error::Connect)?;
         #[cfg(feature = "tracing")]
         debug!("Connection Successful, connection info: \n{:#?}", response);
 
         let (mut sink, mut stream) = socket.split();
         {
-            let mut ctx = HandshakeContext::new(&mut sink, &mut stream, &codec);
+            let mut ctx = HandshakeContext::new(&mut sink, &mut stream, &codec, bounds);
             handler.on_connected(&mut ctx).await?;
             // The connection ended during the handshake and the handler
             // carried on: there is no connection to hand over.
@@ -181,7 +194,7 @@ where
         // runs still records why its connection ended.
         let channels = LoopChannels::new(Arc::clone(&end_slot), tx_rx, rx_tx);
         let socket_handle = tokio::spawn(async move {
-            socket_loop_split(channels, sink, stream, keepalive, last_heard).await;
+            socket_loop_split(channels, sink, stream, keepalive, bounds, last_heard).await;
         });
         Ok(Socketeer {
             url,
@@ -279,7 +292,8 @@ where
     /// # Errors
     ///
     /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
-    /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`]
+    /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
+    ///   or, once this side began closing, at once with [`CloseReason::Local`]
     #[cfg_attr(feature = "tracing", instrument(skip(self, message)))]
     pub async fn send(&self, message: C::Tx) -> Result<(), Error> {
         self.end_slot.ensure_open()?;
@@ -310,7 +324,9 @@ where
     ///
     /// # Errors
     ///
-    /// - The connection's [`CloseReason`] once it has ended
+    /// - The connection's [`CloseReason`] once it has ended, or, once this
+    ///   side began closing (a [`Message::Close`] sent here begins it),
+    ///   [`CloseReason::Local`] at once
     pub async fn send_raw(&self, message: Message) -> Result<(), CloseReason> {
         send_confirmed(&self.sender, &self.end_slot, message).await
     }
@@ -348,22 +364,31 @@ where
         Self::connect_with_codec(&url, options, codec, handler).await
     }
 
-    /// Close the WebSocket connection gracefully, and wait for it to end: for
-    /// the peer's reply to the Close, or for the socket to end, without a
-    /// bound. A due keepalive, or an inbound data frame, can end the wait
-    /// sooner. Inbound frames not yet read are discarded, since this consumes
-    /// the handle that would read them.
+    /// Close the WebSocket connection gracefully, and wait for it to end.
+    ///
+    /// The Close follows any frame already queued. The close waits for the
+    /// peer's reply to this side's Close, within the reply bound (see
+    /// [`CLOSE_REPLY_TIMEOUT`]), which starts when the close begins. The
+    /// bound covers frames queued ahead of the Close, a write the peer has
+    /// stopped taking, and the reply; once it passes, the connection ends
+    /// [`CloseReason::Local`]. A close dropped before it returns still ends
+    /// the connection within the bound. Inbound frames not yet read are
+    /// discarded, since this consumes the handle that would read them.
+    ///
     /// # Errors
     /// - The connection's [`CloseReason`] if it did not end gracefully (the
     ///   reason is not [`is_graceful`](CloseReason::is_graceful)). A close
-    ///   the peer made first succeeds.
+    ///   the peer made first, or never answers, succeeds.
     #[cfg_attr(feature = "tracing", instrument(skip(self)))]
-    pub async fn close(self) -> Result<(), CloseReason> {
+    pub async fn close(mut self) -> Result<(), CloseReason> {
         #[cfg(feature = "tracing")]
         debug!("Closing Connection");
-        let closed = send_close(&self.sender, &self.end_slot).await;
-        // Nothing will read the inbound frames now, so the loop must not wait
-        // on them.
+        // This handle reads no more, so frames still arriving must hold back
+        // neither the Close nor, once it is out, the peer's reply.
+        let closed = tokio::select! {
+            closed = send_close(&self.sender, &self.end_slot) => closed,
+            () = self.receiver.discard() => unreachable!("discarding never ends"),
+        };
         drop(self.receiver);
         // Once this side's Close is out the connection ends Local, so the
         // send's result is the close's; wait for the loop to let go first. A

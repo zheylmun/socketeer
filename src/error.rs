@@ -24,9 +24,8 @@ pub enum Error {
     /// [`CloseReason::Socket`].
     #[error("WebSocket connect failed")]
     Connect(#[source] tungstenite::Error),
-    /// The connection has ended, as [`CloseReason`] sets out. A send after this side's
-    /// close returns it at once, with [`CloseReason::Local`], while the
-    /// connection is still closing.
+    /// The connection has ended, or, for a send, this side has begun closing
+    /// it (see [`CloseReason::Local`]).
     #[error("WebSocket closed")]
     Closed {
         /// Why the connection ended.
@@ -43,7 +42,8 @@ pub enum Error {
 
 /// Why a connection ended.
 ///
-/// Once a connection ends, every handle reports the same reason:
+/// Once a connection ends, every handle reports the same reason (a send
+/// refused before then reports [`CloseReason::Local`]; see it):
 /// - each method returns it: bare from a method whose only failure is the
 ///   end, and as [`Error::Closed`] from one that also runs the codec.
 ///   Receiving first delivers the frames that arrived before the end;
@@ -61,8 +61,12 @@ pub enum CloseReason {
     /// This side closed it: a Close from this side went out, by any path
     /// (such as [`Socketeer::close`](crate::Socketeer::close) or
     /// [`SocketeerTx::close`](crate::SocketeerTx::close)), whatever happened
-    /// while it waited for the peer's. A send refused once this side has
-    /// begun closing carries it too.
+    /// while it waited for the peer's, or the close this side began passed
+    /// its reply bound (see [`CLOSE_REPLY_TIMEOUT`](crate::CLOSE_REPLY_TIMEOUT))
+    /// before the Close could go out. A send refused once this side has
+    /// begun closing carries it too, at once and before the connection
+    /// ends: from the moment any handle's close begins, or a
+    /// [`Message::Close`] is sent raw.
     Local,
     /// The peer closed it before this side's Close went out.
     #[non_exhaustive]
@@ -78,8 +82,10 @@ pub enum CloseReason {
         frame: Option<CloseFrame>,
     },
     /// The peer stayed silent past the keepalive deadline after connecting
-    /// returned, so it was presumed dead and ended. When that deadline falls,
-    /// and why connecting itself is not covered, is set out under
+    /// returned, so it was presumed dead and ended, or, on Linux, left a
+    /// write unacknowledged that long, from the connection's handshake on.
+    /// When that deadline falls, and what of connecting it covers, is set
+    /// out under
     /// [`Keepalive::timeout`](crate::Keepalive::timeout).
     KeepaliveTimeout,
     /// The socket failed.

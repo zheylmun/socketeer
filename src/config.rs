@@ -30,16 +30,8 @@ pub struct ConnectOptions {
 /// # Hearing the peer
 ///
 /// The peer is heard whenever the socket reads any bytes from it: any frame,
-/// not only a Pong, and any part of one still arriving. The peer taking bytes
-/// of a socket write that found the send buffer full counts too, since a
-/// link that has gone half-open takes nothing. Outgoing traffic alone does
-/// not count.
-///
-/// The peer taking bytes is seen only while a write waits for room, and only
-/// as often as TCP reports room, which it does in bursts. Bytes the socket
-/// has accepted but the peer has not yet taken are not seen at all, so after
-/// the last write the peer is next heard when its answer to a keepalive,
-/// queued behind those bytes, arrives.
+/// not only a Pong, and any part of one still arriving. Outgoing traffic
+/// does not count, nor does the peer taking it.
 ///
 /// # Examples
 ///
@@ -77,6 +69,8 @@ impl Keepalive {
     /// * `interval` - time with nothing heard from the peer before a
     ///   keepalive is sent; not zero. One too large for the clock to reach,
     ///   such as [`Duration::MAX`], never falls due, so no keepalive is sent.
+    ///   Without a timeout, one that falls due also sets a close's reply
+    ///   bound (see [`CLOSE_REPLY_TIMEOUT`](crate::CLOSE_REPLY_TIMEOUT)).
     ///
     /// # Panics
     ///
@@ -116,11 +110,22 @@ impl Keepalive {
     ///
     /// A message that takes longer than `timeout` to arrive therefore does
     /// not end the connection, and a dead peer is ended within the same
-    /// bound. An upload keeps a live peer only while the peer is seen taking
-    /// bytes at least once per `timeout`, and drains what is buffered within
-    /// the interval + `timeout` after the last write. For a peer that reads
-    /// slowly, set `timeout` above the time it takes to drain a full send
-    /// buffer.
+    /// bound.
+    ///
+    /// While a socket write waits for room in the send buffer, the bound is
+    /// held still: a keepalive cannot go out, and the peer may be busy
+    /// taking the write. On Linux the kernel ends a write the peer takes
+    /// none of for `timeout` (`TCP_USER_TIMEOUT`, at least a millisecond, and
+    /// not set for a `timeout` above `i32::MAX` milliseconds, about 24.8
+    /// days), with
+    /// [`CloseReason::KeepaliveTimeout`](crate::CloseReason::KeepaliveTimeout):
+    /// a dead link, and also a live peer that stops reading, so its receive
+    /// window stays shut that long. For a peer that may pause reading while
+    /// you upload, set `timeout` above the longest pause. Elsewhere the
+    /// operating system's own retransmission limit ends a dead link, which
+    /// can take minutes, with
+    /// [`CloseReason::Socket`](crate::CloseReason::Socket), and a peer that
+    /// stops reading keeps the connection while the write waits.
     ///
     /// The bound is suspended while the receive buffer is full, since the
     /// connection is not read then: once reading resumes the peer has
@@ -129,7 +134,12 @@ impl Keepalive {
     /// The bound starts once connecting returns. The TCP connect, the
     /// WebSocket upgrade and
     /// [`ConnectionHandler::on_connected`](crate::ConnectionHandler::on_connected)
-    /// are not covered, so where a half-open link must not hang them, wrap
+    /// are not covered, except that on Linux the kernel's bound on
+    /// unacknowledged writes holds from the TCP connect on: the upgrade then
+    /// fails with [`Error::Connect`](crate::Error::Connect), and a handshake
+    /// write with [`CloseReason::KeepaliveTimeout`](crate::CloseReason::KeepaliveTimeout)
+    /// (see [`HandshakeContext`](crate::HandshakeContext)). Where a
+    /// half-open link must not hang them, wrap
     /// [`Socketeer::connect_with`](crate::Socketeer::connect_with) or
     /// [`Socketeer::reconnect`](crate::Socketeer::reconnect) in
     /// [`tokio::time::timeout`].
@@ -140,7 +150,8 @@ impl Keepalive {
     ///   zero. One too large for the clock to reach, such as [`Duration::MAX`],
     ///   never falls due, so no peer is ended. It counts from a keepalive, so
     ///   with a [`Self::every`] interval that never falls due, no peer is
-    ///   ended either.
+    ///   ended either. One that falls due is also a close's reply bound (see
+    ///   [`CLOSE_REPLY_TIMEOUT`](crate::CLOSE_REPLY_TIMEOUT)).
     ///
     /// # Panics
     ///
@@ -240,7 +251,9 @@ impl ConnectOptionsBuilder {
     }
 
     /// Send no keepalives. A silent peer is then never detected, and while
-    /// the receive buffer is full nothing keeps the connection alive.
+    /// the receive buffer is full nothing keeps the connection alive. A
+    /// close's reply bound is then
+    /// [`CLOSE_REPLY_TIMEOUT`](crate::CLOSE_REPLY_TIMEOUT).
     #[must_use]
     pub fn no_keepalive(mut self) -> Self {
         self.options.keepalive = None;

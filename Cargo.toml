@@ -39,6 +39,10 @@ url = "2"
 name = "echo_chat"
 required-features = ["mocking"]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# TCP_USER_TIMEOUT, which bounds unacknowledged writes.
+socket2 = { version = "0.6", features = ["all"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }
 tracing-subscriber = "0.3"
