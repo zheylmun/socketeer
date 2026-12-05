@@ -24,8 +24,6 @@ use bytes::Bytes;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
-use crate::Error;
-
 /// A complete WebSocket data message: what the connection delivers, raw from
 /// [`crate::Socketeer::next_raw_message`],
 /// [`crate::SocketeerRx::next_raw_message`] and
@@ -77,6 +75,55 @@ impl DataMessage {
             Self::Binary(bytes) => bytes,
         }
     }
+
+    /// The message's kind, for error messages.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Text(_) => "Text",
+            Self::Binary(_) => "Binary",
+        }
+    }
+}
+
+/// Why a [`Codec`] could not encode a value.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EncodeError {
+    /// The value did not encode as JSON, as from [`JsonCodec`].
+    #[error("failed to encode a value as JSON")]
+    Json(#[source] serde_json::Error),
+    /// The value did not encode as `MessagePack`, as from [`MsgPackCodec`].
+    #[cfg(feature = "msgpack")]
+    #[error("failed to encode a value as MessagePack")]
+    MsgPack(#[source] rmp_serde::encode::Error),
+    /// The value did not encode, for a reason of the codec's own type: how a
+    /// custom codec reports an error none of the other variants carries.
+    #[error("failed to encode a value")]
+    Custom(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// Why a [`Codec`] could not decode a [`DataMessage`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DecodeError {
+    /// The message's payload did not parse as JSON, as from [`JsonCodec`].
+    #[error("failed to decode a JSON message")]
+    Json(#[source] serde_json::Error),
+    /// The message's payload did not parse as `MessagePack`, as from
+    /// [`MsgPackCodec`].
+    #[cfg(feature = "msgpack")]
+    #[error("failed to decode a MessagePack message")]
+    MsgPack(#[source] rmp_serde::decode::Error),
+    /// The message's payload did not decode, for a reason of the codec's own
+    /// type: how a custom codec reports an error none of the other variants
+    /// carries.
+    #[error("failed to decode a message")]
+    Custom(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// A message of a kind this receiver does not take, handed back: Text to
+    /// a codec that decodes only Binary, say, or Binary to
+    /// [`HandshakeContext::recv_text`](crate::HandshakeContext::recv_text).
+    #[error("unexpected {} message", .0.kind())]
+    UnexpectedMessage(DataMessage),
 }
 
 impl From<DataMessage> for Message {
@@ -111,6 +158,49 @@ impl TryFrom<Message> for DataMessage {
 /// [`crate::Socketeer::send`] and [`crate::Socketeer::next_message`]. A codec is
 /// free to use the same type on both sides (most common) or to use different
 /// types when a protocol's send and receive shapes differ.
+///
+/// # Examples
+///
+/// A custom codec reports a payload it cannot parse as
+/// [`DecodeError::Custom`], boxing its own error with `into`, and hands a
+/// message of a kind it does not take back whole as
+/// [`DecodeError::UnexpectedMessage`]; `decode` takes the message by value so
+/// that needs no clone.
+///
+/// ```
+/// use socketeer::{Codec, DataMessage, DecodeError, EncodeError, Message};
+///
+/// /// Counters sent and received as decimal Text.
+/// struct Counter;
+///
+/// impl Codec for Counter {
+///     type Tx = u64;
+///     type Rx = u64;
+///
+///     fn encode(&self, value: &u64) -> Result<Message, EncodeError> {
+///         Ok(Message::text(value.to_string()))
+///     }
+///
+///     fn decode(&self, message: DataMessage) -> Result<u64, DecodeError> {
+///         match message {
+///             DataMessage::Text(text) => {
+///                 text.parse::<u64>().map_err(|e| DecodeError::Custom(e.into()))
+///             }
+///             binary @ DataMessage::Binary(_) => Err(DecodeError::UnexpectedMessage(binary)),
+///         }
+///     }
+/// }
+///
+/// assert_eq!(Counter.decode(DataMessage::Text("42".into())).unwrap(), 42);
+/// assert!(matches!(
+///     Counter.decode(DataMessage::Text("x".into())),
+///     Err(DecodeError::Custom(_))
+/// ));
+/// assert!(matches!(
+///     Counter.decode(DataMessage::Binary(vec![1].into())),
+///     Err(DecodeError::UnexpectedMessage(DataMessage::Binary(_)))
+/// ));
+/// ```
 pub trait Codec: Send + Sync + 'static {
     /// The type accepted by [`crate::Socketeer::send`].
     type Tx;
@@ -119,24 +209,29 @@ pub trait Codec: Send + Sync + 'static {
 
     /// Encode a value of [`Self::Tx`] into a WebSocket [`Message`].
     /// # Errors
-    /// - If the value cannot be encoded. The stock codecs return
-    ///   [`Error::Codec`]; [`RawCodec`] never fails.
-    fn encode(&self, value: &Self::Tx) -> Result<Message, Error>;
+    /// - An [`EncodeError`] if the value cannot be encoded: the stock codecs
+    ///   return their own variant (such as [`EncodeError::Json`]); a custom
+    ///   codec returns whichever fits, [`EncodeError::Custom`] for an error of
+    ///   its own type. [`RawCodec`] never fails.
+    fn encode(&self, value: &Self::Tx) -> Result<Message, EncodeError>;
 
     /// Decode a [`DataMessage`] into a value of [`Self::Rx`].
     /// # Errors
-    /// - If the message cannot be decoded. The stock codecs return
-    ///   [`Error::Codec`] for a payload that does not deserialize, and
-    ///   [`Error::UnexpectedMessageType`] for a kind of message they do not decode;
-    ///   [`RawCodec`] never fails.
-    fn decode(&self, message: DataMessage) -> Result<Self::Rx, Error>;
+    /// - A [`DecodeError`] if the message cannot be decoded: the stock codecs
+    ///   return their own variant (such as [`DecodeError::Json`]) for a
+    ///   payload that does not deserialize, and
+    ///   [`DecodeError::UnexpectedMessage`] for a kind of message they do not
+    ///   decode; a custom codec returns whichever fits,
+    ///   [`DecodeError::Custom`] for an error of its own type. [`RawCodec`]
+    ///   never fails.
+    fn decode(&self, message: DataMessage) -> Result<Self::Rx, DecodeError>;
 }
 
 /// JSON codec backed by `serde_json`.
 ///
-/// Encodes outgoing values as [`Message::Text`]. Decodes incoming `Text`
-/// frames and, for compatibility with servers that send JSON in binary frames,
-/// also accepts [`Message::Binary`].
+/// Encodes outgoing values as [`Message::Text`]. Decodes incoming
+/// [`DataMessage::Text`] and, for compatibility with servers that send JSON in
+/// binary frames, also [`DataMessage::Binary`].
 pub struct JsonCodec<Rx, Tx>(PhantomData<fn() -> (Rx, Tx)>);
 
 impl<Rx, Tx> JsonCodec<Rx, Tx> {
@@ -175,26 +270,21 @@ where
     type Tx = Tx;
     type Rx = Rx;
 
-    fn encode(&self, value: &Self::Tx) -> Result<Message, Error> {
-        let text = serde_json::to_string(value).map_err(|e| Error::Codec(Box::new(e)))?;
+    fn encode(&self, value: &Self::Tx) -> Result<Message, EncodeError> {
+        let text = serde_json::to_string(value).map_err(EncodeError::Json)?;
         Ok(Message::Text(text.into()))
     }
 
-    fn decode(&self, message: DataMessage) -> Result<Self::Rx, Error> {
-        match message {
-            DataMessage::Text(text) => {
-                serde_json::from_str(&text).map_err(|e| Error::Codec(Box::new(e)))
-            }
-            DataMessage::Binary(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|e| Error::Codec(Box::new(e)))
-            }
-        }
+    fn decode(&self, message: DataMessage) -> Result<Self::Rx, DecodeError> {
+        serde_json::from_slice(&message.into_bytes()).map_err(DecodeError::Json)
     }
 }
 
 /// `MessagePack` codec backed by `rmp-serde`.
 ///
-/// Encodes outgoing values as [`Message::Binary`]. Decodes only `Binary` frames.
+/// Encodes outgoing values as [`Message::Binary`]. Decodes only
+/// [`DataMessage::Binary`]; a [`DataMessage::Text`] comes back as
+/// [`DecodeError::UnexpectedMessage`].
 #[cfg(feature = "msgpack")]
 pub struct MsgPackCodec<Rx, Tx>(PhantomData<fn() -> (Rx, Tx)>);
 
@@ -240,17 +330,17 @@ where
     type Tx = Tx;
     type Rx = Rx;
 
-    fn encode(&self, value: &Self::Tx) -> Result<Message, Error> {
-        let bytes = rmp_serde::to_vec_named(value).map_err(|e| Error::Codec(Box::new(e)))?;
+    fn encode(&self, value: &Self::Tx) -> Result<Message, EncodeError> {
+        let bytes = rmp_serde::to_vec_named(value).map_err(EncodeError::MsgPack)?;
         Ok(Message::Binary(bytes.into()))
     }
 
-    fn decode(&self, message: DataMessage) -> Result<Self::Rx, Error> {
+    fn decode(&self, message: DataMessage) -> Result<Self::Rx, DecodeError> {
         match message {
             DataMessage::Binary(bytes) => {
-                rmp_serde::from_slice(&bytes).map_err(|e| Error::Codec(Box::new(e)))
+                rmp_serde::from_slice(&bytes).map_err(DecodeError::MsgPack)
             }
-            text @ DataMessage::Text(_) => Err(Error::UnexpectedMessageType(Box::new(text.into()))),
+            text @ DataMessage::Text(_) => Err(DecodeError::UnexpectedMessage(text)),
         }
     }
 }
@@ -276,11 +366,11 @@ impl Codec for RawCodec {
     type Tx = Message;
     type Rx = DataMessage;
 
-    fn encode(&self, value: &Self::Tx) -> Result<Message, Error> {
+    fn encode(&self, value: &Self::Tx) -> Result<Message, EncodeError> {
         Ok(value.clone())
     }
 
-    fn decode(&self, message: DataMessage) -> Result<Self::Rx, Error> {
+    fn decode(&self, message: DataMessage) -> Result<Self::Rx, DecodeError> {
         Ok(message)
     }
 }
@@ -347,10 +437,17 @@ mod tests {
     }
 
     #[test]
-    fn json_codec_surfaces_decode_failure_as_codec_error() {
+    fn json_codec_surfaces_decode_failure_as_json() {
         let codec: JsonCodec<TestMsg, TestMsg> = JsonCodec::new();
         let result = codec.decode(DataMessage::Text("not json".into()));
-        assert!(matches!(result.unwrap_err(), Error::Codec(_)));
+        assert!(matches!(result.unwrap_err(), DecodeError::Json(_)));
+    }
+
+    #[test]
+    fn json_codec_surfaces_encode_failure_as_json() {
+        let codec: JsonCodec<(), std::collections::HashMap<(u8, u8), u8>> = JsonCodec::new();
+        let result = codec.encode(&std::collections::HashMap::from([((1, 2), 3)]));
+        assert!(matches!(result.unwrap_err(), EncodeError::Json(_)));
     }
 
     #[cfg(feature = "msgpack")]
@@ -371,21 +468,24 @@ mod tests {
 
     #[cfg(feature = "msgpack")]
     #[test]
-    fn msgpack_codec_rejects_text_frame() {
+    fn msgpack_codec_rejects_text_message() {
         let codec: MsgPackCodec<TestMsg, TestMsg> = MsgPackCodec::new();
         let result = codec.decode(DataMessage::Text("not msgpack".into()));
-        assert!(matches!(
-            result.unwrap_err(),
-            Error::UnexpectedMessageType(_)
-        ));
+        assert!(
+            matches!(
+                &result,
+                Err(DecodeError::UnexpectedMessage(DataMessage::Text(t))) if t.as_str() == "not msgpack"
+            ),
+            "got {result:?}"
+        );
     }
 
     #[cfg(feature = "msgpack")]
     #[test]
-    fn msgpack_codec_surfaces_decode_failure_as_codec_error() {
+    fn msgpack_codec_surfaces_decode_failure_as_msgpack() {
         let codec: MsgPackCodec<TestMsg, TestMsg> = MsgPackCodec::new();
         let result = codec.decode(DataMessage::Binary(Bytes::from_static(b"not msgpack")));
-        assert!(matches!(result.unwrap_err(), Error::Codec(_)));
+        assert!(matches!(result.unwrap_err(), DecodeError::MsgPack(_)));
     }
 
     #[test]

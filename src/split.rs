@@ -53,7 +53,7 @@ impl<C: Codec> SocketeerTx<C> {
     /// Encode and send a message, awaiting confirmation that this specific send
     /// reached the socket. See [`Socketeer::send`](crate::Socketeer::send).
     /// # Errors
-    /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
+    /// - [`Error::Encode`] with the [`EncodeError`](crate::EncodeError) [`Codec::encode`] returns, if the value does not encode while the connection is open
     /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
     ///   or, once this side began closing, at once with [`CloseReason::Closing`]
     pub async fn send(&self, message: C::Tx) -> Result<(), Error> {
@@ -76,7 +76,7 @@ impl<C: Codec> SocketeerTx<C> {
     /// connection, and surfaces through the receive half and
     /// [`Self::close_reason`].
     /// # Errors
-    /// - The error [`Codec::encode`] returns if the value does not encode, while the connection is open
+    /// - [`Error::Encode`] with the [`EncodeError`](crate::EncodeError) [`Codec::encode`] returns, if the value does not encode while the connection is open
     /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
     ///   or, once this side began closing, at once with [`CloseReason::Closing`]
     pub async fn send_unconfirmed(&self, message: C::Tx) -> Result<(), Error> {
@@ -190,10 +190,10 @@ where
     /// # Errors
     /// - [`Error::Closed`] once the connection has ended and the frames received
     ///   before the end have been delivered, with its [`CloseReason`]
-    /// - The error [`Codec::decode`] returns if the frame does not decode
+    /// - [`Error::Decode`] with the [`DecodeError`](crate::DecodeError) [`Codec::decode`] returns, if the message does not decode
     pub async fn next_message(&mut self) -> Result<C::Rx, Error> {
         let message = recv_raw(&mut self.receiver, &self.end_slot).await?;
-        self.codec.decode(message)
+        Ok(self.codec.decode(message)?)
     }
 
     /// Wait for the next [`DataMessage`] without decoding.
@@ -287,7 +287,10 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        poll_recv_raw(&mut this.receiver, &this.end_slot, cx)
-            .map(|frame| frame.map(|result| result.and_then(|message| this.codec.decode(message))))
+        poll_recv_raw(&mut this.receiver, &this.end_slot, cx).map(|frame| {
+            frame.map(|result| {
+                result.and_then(|message| this.codec.decode(message).map_err(Error::from))
+            })
+        })
     }
 }

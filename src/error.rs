@@ -2,7 +2,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use thiserror::Error;
-use tokio_tungstenite::tungstenite::{self, Message, protocol::CloseFrame};
+
+use crate::{DecodeError, EncodeError};
+use tokio_tungstenite::tungstenite::{self, protocol::CloseFrame};
 
 /// Error type for the Socketeer library.
 /// This type is used to represent all possible external errors that can occur when using the Socketeer library.
@@ -32,12 +34,12 @@ pub enum Error {
         #[from]
         reason: CloseReason,
     },
-    /// Error thrown if a message type not handled by `socketeer` is received.
-    #[error("Unexpected Message type: {0}")]
-    UnexpectedMessageType(Box<Message>),
-    /// Error thrown if a [`crate::Codec`] fails to encode or decode a message.
-    #[error("Codec error")]
-    Codec(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The connection's [`Codec`](crate::Codec) could not encode a value.
+    #[error(transparent)]
+    Encode(#[from] EncodeError),
+    /// A received message could not be decoded.
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
 }
 
 /// Why a connection ended.
@@ -73,7 +75,7 @@ pub enum CloseReason {
     },
     /// This side's close has begun and its end is not yet known: what a send
     /// is refused with, at once, from the moment any handle's close begins,
-    /// or a [`Message::Close`] is sent raw, until the connection ends. It is
+    /// or a [`Message::Close`](tungstenite::Message::Close) is sent raw, until the connection ends. It is
     /// never a connection's end, so none of
     /// [`Socketeer::close_reason`](crate::Socketeer::close_reason),
     /// [`SocketeerTx::close_reason`](crate::SocketeerTx::close_reason) and

@@ -161,7 +161,7 @@ pub(crate) fn encode_open<C: Codec>(
     value: &C::Tx,
 ) -> Result<Message, Error> {
     open?;
-    codec.encode(value)
+    Ok(codec.encode(value)?)
 }
 
 /// How far this side's close has gone, as the loop sees it.
@@ -1549,8 +1549,14 @@ mod tests {
         assert_eq!(reason.to_string(), "socket failed");
         let connect = Error::Connect(tungstenite::Error::ConnectionClosed);
         assert_eq!(connect.to_string(), "WebSocket connect failed");
-        let codec = Error::Codec("bad payload".into());
-        assert_eq!(codec.to_string(), "Codec error");
+        let codec = Error::Decode(crate::DecodeError::Custom("bad payload".into()));
+        assert_eq!(codec.to_string(), "failed to decode a message");
+        assert_eq!(
+            std::error::Error::source(&codec)
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("bad payload")
+        );
     }
 
     #[test]

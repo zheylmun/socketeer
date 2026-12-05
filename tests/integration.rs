@@ -12,8 +12,9 @@ use tokio_tungstenite::tungstenite::Message;
 use futures::{FutureExt, SinkExt, StreamExt};
 use socketeer::{
     CLOSE_REPLY_TIMEOUT, CloseReason, Codec, ConnectOptions, ConnectionHandler, DataMessage,
-    EchoControlMessage, Error, HandshakeContext, JsonCodec, Keepalive, KeepaliveMessage,
-    NoopHandler, RawCodec, Socketeer, auth_echo_server, echo_server, get_mock_address,
+    DecodeError, EchoControlMessage, Error, HandshakeContext, JsonCodec, Keepalive,
+    KeepaliveMessage, NoopHandler, RawCodec, Socketeer, auth_echo_server, echo_server,
+    get_mock_address,
 };
 
 mod support;
@@ -740,10 +741,18 @@ async fn test_handshake_recv_text_rejects_binary() {
         ) -> Result<(), Error> {
             let payload =
                 rmp_serde::to_vec_named(&EchoControlMessage::Message("hi".into())).unwrap();
+            let payload_sent = payload.clone();
             ctx.send_binary(payload).await?;
-            // recv_text must reject the echoed Binary frame.
+            // recv_text must reject the echoed Binary frame, handing it back.
             let err = ctx.recv_text().await.unwrap_err();
-            assert!(matches!(err, Error::UnexpectedMessageType(_)));
+            assert!(
+                matches!(
+                    &err,
+                    Error::Decode(DecodeError::UnexpectedMessage(DataMessage::Binary(b)))
+                        if b.as_ref() == payload_sent.as_slice()
+                ),
+                "got {err:?}"
+            );
             Ok(())
         }
     }
@@ -757,6 +766,32 @@ async fn test_handshake_recv_text_rejects_binary() {
     )
     .await
     .unwrap();
+    socketeer.close().await.unwrap();
+}
+
+/// A message of a kind the codec does not decode comes back with its payload.
+#[cfg(feature = "msgpack")]
+#[tokio::test]
+async fn test_msgpack_next_message_hands_back_a_text_message() {
+    let server_address = get_mock_address(echo_server).await;
+    let mut socketeer: Socketeer<MsgPackCodec<EchoControlMessage, EchoControlMessage>> =
+        Socketeer::connect(&format!("ws://{server_address}"))
+            .await
+            .unwrap();
+    let stray = serde_json::to_string(&EchoControlMessage::Message("stray".into())).unwrap();
+    socketeer
+        .send_raw(Message::Text(stray.clone().into()))
+        .await
+        .unwrap();
+    let received = socketeer.next_message().await;
+    assert!(
+        matches!(
+            &received,
+            Err(Error::Decode(DecodeError::UnexpectedMessage(DataMessage::Text(t))))
+                if t.as_str() == stray
+        ),
+        "got {received:?}"
+    );
     socketeer.close().await.unwrap();
 }
 

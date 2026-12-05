@@ -9,6 +9,9 @@ fn reexports_resolve() {
     fn _takes_utf8_bytes(_: socketeer::Utf8Bytes) {}
     fn _takes_header_map(_: socketeer::http::HeaderMap) {}
     fn _takes_ws_error(_: socketeer::tungstenite::Error) {}
+    fn _takes_json_error(_: socketeer::serde_json::Error) {}
+    #[cfg(feature = "msgpack")]
+    fn _takes_msgpack_error(_: socketeer::rmp_serde::decode::Error) {}
     #[cfg(feature = "mocking")]
     fn _takes_ws_stream(_: socketeer::WebSocketStreamType) {}
 }
