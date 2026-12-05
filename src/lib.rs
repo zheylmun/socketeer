@@ -27,14 +27,16 @@ pub use split::{ReuniteError, SocketeerRx, SocketeerTx};
 pub use tokio_tungstenite::tungstenite::{self, Message, http};
 
 use socket_loop::{
-    EndBounds, EndSlot, Inbound, LoopChannels, TxChannelPayload, encode_open, poll_recv_raw,
-    recv_raw, send_close, send_confirmed, socket_loop_split,
+    EndBounds, EndSlot, Inbound, LoopChannels, TxChannelPayload, encode_open, normal_close,
+    poll_recv_raw, recv_raw, send_close, send_confirmed, socket_loop_split,
 };
 
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
 use futures::{Stream, StreamExt};
 use tokio::sync::mpsc;
@@ -317,11 +319,12 @@ where
     /// Send a raw [`Message`] to the WebSocket connection without running the codec.
     ///
     /// Useful for sending control frames or pre-encoded payloads. A
-    /// [`Message::Close`] sent this way, such as one with a close code of
-    /// your own, begins this side's close and returns once the frame is
-    /// written, without waiting for the peer's reply; a later
-    /// [`Self::close`] waits for the connection's end and reports it. A
-    /// connection that has already ended, gracefully or not, is an error.
+    /// [`Message::Close`] sent this way begins this side's close and returns
+    /// once the frame is written, without waiting for the peer's reply; a
+    /// later [`Self::close`] waits for the connection's end and reports it.
+    /// To close with a code of your own and learn how it ended in one call,
+    /// use [`Self::close_with`]. A connection that has already ended,
+    /// gracefully or not, is an error.
     ///
     /// # Errors
     ///
@@ -363,6 +366,7 @@ where
             &self.end_slot,
             self.receiver,
             self.socket_handle,
+            normal_close(),
         )
         .await
         {
@@ -377,7 +381,9 @@ where
     }
 
     /// Close the WebSocket connection and wait for it to end: it succeeds
-    /// when the peer answers, or closed first.
+    /// when the peer answers, or closed first. The Close carries
+    /// [`CloseCode::Normal`](tungstenite::protocol::frame::coding::CloseCode::Normal);
+    /// [`Self::close_with`] sends one of your own, and is otherwise this.
     ///
     /// The Close follows any frame already queued. The close waits for the
     /// peer's reply to this side's Close, within the reply bound (see
@@ -395,8 +401,27 @@ where
     ///   reason is not [`is_graceful`](CloseReason::is_graceful)), such as
     ///   [`CloseReason::CloseUnanswered`]. A close the peer made first
     ///   succeeds.
-    #[cfg_attr(feature = "tracing", instrument(skip(self)))]
     pub async fn close(self) -> Result<(), CloseReason> {
+        self.close_with(normal_close()).await
+    }
+
+    /// Close the connection as [`Self::close`] does, with `frame` as this
+    /// side's Close: a close code and reason of your own. A close already
+    /// under way (a raw Close sent earlier) is joined, and `frame` is not
+    /// sent.
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - the Close to send. RFC 6455 limits its reason to 123
+    ///   bytes and its code to those
+    ///   [`CloseCode::is_allowed`](tungstenite::protocol::frame::coding::CloseCode::is_allowed)
+    ///   accepts; a frame breaking either rule is sent as is, and the peer
+    ///   may reject it
+    ///
+    /// # Errors
+    /// - As [`Self::close`]
+    #[cfg_attr(feature = "tracing", instrument(skip(self)))]
+    pub async fn close_with(self, frame: CloseFrame) -> Result<(), CloseReason> {
         #[cfg(feature = "tracing")]
         debug!("Closing Connection");
         shut_down(
@@ -404,6 +429,7 @@ where
             &self.end_slot,
             self.receiver,
             self.socket_handle,
+            frame,
         )
         .await
     }
@@ -417,9 +443,10 @@ async fn shut_down(
     end_slot: &EndSlot,
     mut receiver: Inbound,
     socket_handle: tokio::task::JoinHandle<()>,
+    frame: CloseFrame,
 ) -> Result<(), CloseReason> {
     let closed = tokio::select! {
-        closed = send_close(sender, end_slot) => closed,
+        closed = send_close(sender, end_slot, frame) => closed,
         () = receiver.discard() => unreachable!("discarding never ends"),
     };
     drop(receiver);

@@ -4399,6 +4399,62 @@ async fn test_a_silent_peer_is_ended_on_time_under_a_send_flood() {
     );
 }
 
+/// `close_with` sends the caller's Close and, like `close`, returns once the
+/// peer has answered it, from either handle.
+#[tokio::test]
+async fn test_close_with_sends_its_frame_and_waits_for_the_answer() {
+    use socketeer::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+    for split in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut received = None;
+            while let Some(Ok(message)) = ws.next().await {
+                if let Message::Close(frame) = message {
+                    received = frame;
+                }
+            }
+            received
+        });
+        let options = ConnectOptions::builder().no_keepalive().build();
+        let socketeer: Socketeer<RawCodec> =
+            Socketeer::connect_with(&format!("ws://{address}"), options)
+                .await
+                .unwrap();
+        let frame = CloseFrame {
+            code: CloseCode::Library(4000),
+            reason: "done here".into(),
+        };
+        let closed = if split {
+            let (tx, rx) = socketeer.split();
+            let closed = tx.close_with(frame).await;
+            assert!(
+                matches!(rx.close_reason(), Some(CloseReason::Local)),
+                "got {:?}",
+                rx.close_reason()
+            );
+            closed
+        } else {
+            socketeer.close_with(frame).await
+        };
+        assert!(closed.is_ok(), "got {closed:?}");
+        let received = timeout(Duration::from_secs(2), peer)
+            .await
+            .expect("peer hung")
+            .unwrap();
+        assert!(
+            matches!(
+                &received,
+                Some(CloseFrame { code: CloseCode::Library(4000), reason })
+                    if reason.as_str() == "done here"
+            ),
+            "the peer got {received:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_close_is_bounded_when_the_timeout_stops_falling_due() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

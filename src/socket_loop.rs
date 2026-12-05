@@ -376,17 +376,24 @@ async fn enqueue(
     Ok(Enqueued::Queued)
 }
 
-/// Send a close frame via the tx channel, or join the close under way, and
-/// wait for the connection to end. A connection that ends gracefully, by
-/// either side, counts as closed.
+/// The Close [`crate::Socketeer::close`] and [`crate::SocketeerTx::close`]
+/// send.
+pub(crate) fn normal_close() -> CloseFrame {
+    CloseFrame {
+        code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+        reason: Utf8Bytes::from_static("Closing Connection"),
+    }
+}
+
+/// Send `frame` as this side's Close via the tx channel, or join the close
+/// under way, and wait for the connection to end. A connection that ends
+/// gracefully, by either side, counts as closed.
 pub(crate) async fn send_close(
     sender: &mpsc::Sender<TxChannelPayload>,
     end_slot: &EndSlot,
+    frame: CloseFrame,
 ) -> Result<(), CloseReason> {
-    let close = Message::Close(Some(CloseFrame {
-        code: tungstenite::protocol::frame::coding::CloseCode::Normal,
-        reason: Utf8Bytes::from_static("Closing Connection"),
-    }));
+    let close = Message::Close(Some(frame));
     let result = match enqueue(sender, end_slot, close, None).await {
         Ok(Enqueued::Queued | Enqueued::CloseUnderWay) => ended(sender, end_slot).await,
         Err(reason) => Err(reason),
@@ -1494,7 +1501,7 @@ mod tests {
             Arc::clone(&end_slot),
             CloseReason::Peer { frame: None },
         ));
-        let result = send_close(&sender, &end_slot).await;
+        let result = send_close(&sender, &end_slot, normal_close()).await;
         exited.await.unwrap();
         assert!(result.is_ok(), "got {result:?}");
     }
@@ -1508,7 +1515,7 @@ mod tests {
             Arc::clone(&end_slot),
             CloseReason::KeepaliveTimeout,
         ));
-        let result = send_close(&sender, &end_slot).await;
+        let result = send_close(&sender, &end_slot, normal_close()).await;
         exited.await.unwrap();
         assert!(matches!(result, Err(CloseReason::KeepaliveTimeout)));
     }

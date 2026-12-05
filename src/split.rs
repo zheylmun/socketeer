@@ -12,12 +12,12 @@ use std::task::{Context, Poll};
 use futures::Stream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, protocol::CloseFrame};
 use url::Url;
 
 use crate::socket_loop::{
-    EndSlot, Inbound, TxChannelPayload, encode_open, poll_recv_raw, recv_raw, send_close,
-    send_confirmed, send_unconfirmed,
+    EndSlot, Inbound, TxChannelPayload, encode_open, normal_close, poll_recv_raw, recv_raw,
+    send_close, send_confirmed, send_unconfirmed,
 };
 use crate::{CloseReason, Codec, ConnectOptions, ConnectionHandler, Error, NoopHandler, Socketeer};
 
@@ -98,7 +98,10 @@ impl<C: Codec> SocketeerTx<C> {
     }
 
     /// Close the connection and wait for it to end: it succeeds when the
-    /// peer answers, or closed first. The receive half observes its stream
+    /// peer answers, or closed first. The Close carries
+    /// [`CloseCode::Normal`](tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal);
+    /// [`Self::close_with`] sends one of your own, and is otherwise this.
+    /// The receive half observes its stream
     /// ending as the signal that the connection has closed, after the frames
     /// the peer sent before its reply.
     ///
@@ -114,7 +117,26 @@ impl<C: Codec> SocketeerTx<C> {
     /// - The connection's [`CloseReason`] if it ended other than gracefully,
     ///   such as [`CloseReason::CloseUnanswered`]
     pub async fn close(&self) -> Result<(), CloseReason> {
-        send_close(&self.sender, &self.end_slot).await
+        self.close_with(normal_close()).await
+    }
+
+    /// Close the connection as [`Self::close`] does, with `frame` as this
+    /// side's Close: a close code and reason of your own. A close already
+    /// under way is joined, and `frame` is not sent.
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - the Close to send. RFC 6455 limits its reason to 123
+    ///   bytes and its code to those
+    ///   [`CloseCode::is_allowed`](tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::is_allowed)
+    ///   accepts; a frame breaking either rule is sent as is, and the peer
+    ///   may reject it in its answer (see
+    ///   [`CloseReason::Local`])
+    ///
+    /// # Errors
+    /// - As [`Self::close`]
+    pub async fn close_with(&self, frame: CloseFrame) -> Result<(), CloseReason> {
+        send_close(&self.sender, &self.end_slot, frame).await
     }
 }
 
