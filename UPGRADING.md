@@ -43,7 +43,7 @@ errors convert into with `?`. Each call returns an error of its own:
 | `send`, `send_unconfirmed`, `HandshakeContext::send` | `Error` | `SendError` (`Closed`, `Closing`, `Encode`) |
 | `next_message`, `HandshakeContext::recv`, `recv_text`, the `Stream` items | `Error` | `RecvError` (`Closed`, `Decode`) |
 | `send_raw`, `send_raw_unconfirmed` | `Error` | `SendRawError` (`Closed`, `Closing`) |
-| `next_raw_message`, `HandshakeContext::recv_raw`, `HandshakeContext::send_raw` | `Error` | `CloseReason` |
+| `next_raw_message`, `HandshakeContext::recv_raw`, `HandshakeContext::send_text`/`send_binary` (now `send_raw`) | `Error` | `CloseReason` |
 | `close`, `close_with` | `Error` | `CloseReason` |
 
 `Error`'s variants changed:
@@ -99,9 +99,6 @@ a codec can keep its payload without copying.
 
 `RawCodec`'s `Tx` and `Rx` are `DataMessage`. A Ping or Close it used to
 send through `send` goes through `send_raw` instead.
-
-`KeepaliveMessage` is `Ping` or `Data(DataMessage)`:
-`KeepaliveMessage::Text(t)` becomes `DataMessage::text(t).into()`.
 
 ### Connection handlers
 
