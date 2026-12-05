@@ -13,7 +13,7 @@ mod stamped;
 pub use bytes::Bytes;
 #[cfg(feature = "msgpack")]
 pub use codec::MsgPackCodec;
-pub use codec::{Codec, JsonCodec, RawCodec};
+pub use codec::{Codec, DataMessage, JsonCodec, RawCodec};
 pub use config::{ConnectOptions, ConnectOptionsBuilder, Keepalive, KeepaliveMessage};
 pub use error::{CloseReason, Error};
 pub use handler::{ConnectionHandler, HandshakeContext, NoopHandler};
@@ -24,7 +24,7 @@ pub use mock_server::{
     EchoControlMessage, WebSocketStreamType, auth_echo_server, echo_server, get_mock_address,
 };
 pub use split::{ReuniteError, SocketeerRx, SocketeerTx};
-pub use tokio_tungstenite::tungstenite::{self, Message, http};
+pub use tokio_tungstenite::tungstenite::{self, Message, Utf8Bytes, http};
 
 use socket_loop::{
     EndBounds, EndSlot, Inbound, LoopChannels, TxChannelPayload, encode_open, normal_close,
@@ -63,7 +63,8 @@ pub const CLOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `C`: A [`Codec`] that defines the connection's `Tx` and `Rx` types and how
 ///   they map to WebSocket frames. Use [`JsonCodec`] for the common case,
 ///   [`MsgPackCodec`] (behind the `msgpack` feature) for `MessagePack`, or
-///   [`RawCodec`] for direct [`Message`] access.
+///   [`RawCodec`] to send any [`Message`] and receive each [`DataMessage`]
+///   as it is.
 /// - `Handler`: A [`ConnectionHandler`] for lifecycle hooks (auth, subscriptions).
 ///   Defaults to [`NoopHandler`] for the simple case.
 /// - `CHANNEL_SIZE`: Capacity of the internal mpsc channels between the
@@ -110,7 +111,7 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         poll_recv_raw(&mut this.receiver, &this.end_slot, cx)
-            .map(|frame| frame.map(|result| result.and_then(|message| this.codec.decode(&message))))
+            .map(|frame| frame.map(|result| result.and_then(|message| this.codec.decode(message))))
     }
 }
 
@@ -189,7 +190,7 @@ where
         }
 
         let (tx_tx, tx_rx) = mpsc::channel::<TxChannelPayload>(CHANNEL_SIZE);
-        let (rx_tx, rx_rx) = mpsc::channel::<Message>(CHANNEL_SIZE);
+        let (rx_tx, rx_rx) = mpsc::channel::<DataMessage>(CHANNEL_SIZE);
         let end_slot = Arc::<EndSlot>::default();
         let keepalive = options.keepalive.clone();
         // Built before the task, so a task its runtime drops before it first
@@ -285,7 +286,7 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip(self)))]
     pub async fn next_message(&mut self) -> Result<C::Rx, Error> {
         let message = recv_raw(&mut self.receiver, &self.end_slot).await?;
-        self.codec.decode(&message)
+        self.codec.decode(message)
     }
 
     /// Encode and send a message via the connection's [`Codec`].
@@ -302,9 +303,8 @@ where
         Ok(self.send_raw(encoded).await?)
     }
 
-    /// Receive the next raw [`Message`] from the WebSocket connection without
-    /// running the codec: a [`Message::Text`] or [`Message::Binary`] frame,
-    /// since the connection handles the control frames itself.
+    /// Receive the next [`DataMessage`] from the WebSocket connection without
+    /// running the codec.
     ///
     /// Useful to handle a message that the codec would reject.
     ///
@@ -312,7 +312,7 @@ where
     ///
     /// - The connection's [`CloseReason`] once it has ended and the frames received
     ///   before the end have been delivered
-    pub async fn next_raw_message(&mut self) -> Result<Message, CloseReason> {
+    pub async fn next_raw_message(&mut self) -> Result<DataMessage, CloseReason> {
         recv_raw(&mut self.receiver, &self.end_slot).await
     }
 

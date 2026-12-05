@@ -11,9 +11,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use futures::{FutureExt, SinkExt, StreamExt};
 use socketeer::{
-    CLOSE_REPLY_TIMEOUT, CloseReason, Codec, ConnectOptions, ConnectionHandler, EchoControlMessage,
-    Error, HandshakeContext, JsonCodec, Keepalive, KeepaliveMessage, NoopHandler, RawCodec,
-    Socketeer, auth_echo_server, echo_server, get_mock_address,
+    CLOSE_REPLY_TIMEOUT, CloseReason, Codec, ConnectOptions, ConnectionHandler, DataMessage,
+    EchoControlMessage, Error, HandshakeContext, JsonCodec, Keepalive, KeepaliveMessage,
+    NoopHandler, RawCodec, Socketeer, auth_echo_server, echo_server, get_mock_address,
 };
 
 mod support;
@@ -187,7 +187,7 @@ async fn test_raw_codec_message_roundtrip() {
         .await
         .unwrap();
     let received = socketeer.next_message().await.unwrap();
-    assert_eq!(received, Message::Text(raw_text.into()));
+    assert_eq!(received, DataMessage::Text(raw_text.into()));
 }
 
 #[tokio::test]
@@ -684,7 +684,7 @@ async fn test_send_raw_next_raw_message() {
         .await
         .unwrap();
     let frame = socketeer.next_raw_message().await.unwrap();
-    assert_eq!(frame, Message::Text(raw_text.into()));
+    assert_eq!(frame, DataMessage::Text(raw_text.into()));
     socketeer.close().await.unwrap();
 }
 
@@ -707,7 +707,7 @@ async fn test_handshake_send_binary_recv_raw() {
                 rmp_serde::to_vec_named(&EchoControlMessage::Message("binary".into())).unwrap();
             ctx.send_binary(payload).await?;
             let echo = ctx.recv_raw().await?;
-            assert!(matches!(echo, Message::Binary(_)));
+            assert!(matches!(echo, DataMessage::Binary(_)));
             Ok(())
         }
     }
@@ -1531,7 +1531,7 @@ async fn test_frames_received_before_the_end_are_delivered_first() {
     .expect("the connection did not end");
     assert_eq!(
         socketeer.next_raw_message().await.unwrap(),
-        Message::text("buffered")
+        DataMessage::Text("buffered".into())
     );
     let end = socketeer.next_raw_message().await;
     assert!(matches!(end, Err(CloseReason::Peer { .. })), "got {end:?}");
@@ -1558,7 +1558,7 @@ async fn test_a_frame_held_under_backpressure_is_delivered_before_the_end() {
             .await
             .expect("hung")
         {
-            Ok(Message::Text(text)) => got.push(text.to_string()),
+            Ok(DataMessage::Text(text)) => got.push(text.to_string()),
             Ok(other) => panic!("unexpected {other:?}"),
             Err(error) => break error,
         }
@@ -3174,7 +3174,7 @@ fn test_a_held_frame_survives_a_runtime_shutdown() {
                 .await
                 .expect("hung")
             {
-                Ok(Message::Text(text)) => got.push(text.to_string()),
+                Ok(DataMessage::Text(text)) => got.push(text.to_string()),
                 Ok(other) => panic!("unexpected {other:?}"),
                 Err(error) => break error,
             }
@@ -3467,7 +3467,7 @@ async fn test_keepalive_timeout_kept_by_continuation_frames() {
         .expect("the message must arrive");
     let expected = format!("a{}", "b".repeat(support::SLOW_PIECES));
     assert!(
-        matches!(&received, Ok(Message::Text(text)) if text.as_str() == expected),
+        matches!(&received, Ok(DataMessage::Text(text)) if text.as_str() == expected),
         "got {received:?}"
     );
 }
@@ -3483,7 +3483,7 @@ async fn test_keepalive_timeout_kept_by_a_frame_still_arriving() {
         .expect("the frame must arrive");
     let expected = "b".repeat(support::SLOW_PIECES);
     assert!(
-        matches!(&received, Ok(Message::Text(text)) if text.as_str() == expected),
+        matches!(&received, Ok(DataMessage::Text(text)) if text.as_str() == expected),
         "got {received:?}"
     );
 }
@@ -3535,7 +3535,7 @@ async fn test_keepalive_timeout_kept_by_bytes_waiting_at_the_deadline() {
     .await;
     for (i, result) in results.into_iter().enumerate() {
         assert!(
-            matches!(&result, Ok(Ok(Message::Binary(bytes))) if bytes.len() == support::SPLIT_FRAME_LENGTH),
+            matches!(&result, Ok(Ok(DataMessage::Binary(bytes))) if bytes.len() == support::SPLIT_FRAME_LENGTH),
             "connection {i}: got {result:?}"
         );
     }
@@ -3588,7 +3588,7 @@ async fn test_no_keepalive_while_a_frame_arrives_faster_than_the_interval() {
         .await
         .expect("the frame must arrive");
     assert!(
-        matches!(&received, Ok(Message::Text(t)) if t.len() == usize::from(LENGTH)),
+        matches!(&received, Ok(DataMessage::Text(t)) if t.len() == usize::from(LENGTH)),
         "got {received:?}"
     );
     let sent = done_rx.await.unwrap();
@@ -3677,7 +3677,7 @@ async fn test_split_close_delivers_a_frame_sent_before_the_reply() {
             .await
             .unwrap();
         assert!(
-            matches!(&got, Ok(Message::Text(t)) if t.as_str() == "late"),
+            matches!(&got, Ok(DataMessage::Text(t)) if t.as_str() == "late"),
             "got {got:?}"
         );
     }
@@ -3737,7 +3737,7 @@ async fn test_reconnect_lets_go_of_a_full_receive_buffer() {
     );
     let first = socketeer.next_raw_message().await;
     assert!(
-        matches!(&first, Ok(Message::Text(t)) if t.as_str() == "burst"),
+        matches!(&first, Ok(DataMessage::Text(t)) if t.as_str() == "burst"),
         "got {first:?}"
     );
 }

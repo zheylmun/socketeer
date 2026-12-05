@@ -6,7 +6,7 @@ use crate::socket_loop::{
     EndBounds, Ending, Item, SocketSink, SocketStream, answer_close, close_message, encode_open,
     until,
 };
-use crate::{CloseReason, Codec, Error};
+use crate::{CloseReason, Codec, DataMessage, Error};
 
 /// Context available during the WebSocket handshake phase.
 ///
@@ -130,7 +130,7 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
 
     /// Receive and decode the next message using the connection's [`Codec`].
     ///
-    /// Skips ping/pong protocol frames. The peer's Close is returned as
+    /// The peer's Close is returned as
     /// [`Error::Closed`] with [`CloseReason::Peer`], carrying its frame,
     /// whatever the codec.
     /// # Errors
@@ -139,7 +139,7 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
     /// - The error [`Codec::decode`] returns if the frame does not decode
     pub async fn recv(&mut self) -> Result<C::Rx, Error> {
         let frame = self.recv_raw().await?;
-        self.codec.decode(&frame)
+        self.codec.decode(frame)
     }
 
     /// Send a raw text frame during the handshake.
@@ -163,29 +163,30 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
 
     /// Receive the next text message during the handshake.
     ///
-    /// Skips ping/pong protocol messages. Returns an error if a binary frame
-    /// is received, or if the connection closes.
+    /// Returns an error if a Binary message is received, or if the connection
+    /// closes.
     /// # Errors
     /// - [`Error::Closed`] with the recorded [`CloseReason`] once the connection has
     ///   ended (see [`HandshakeContext`]), and on every call after that
     /// - [`Error::UnexpectedMessageType`] if a binary message is received
     pub async fn recv_text(&mut self) -> Result<String, Error> {
         match self.recv_raw().await? {
-            Message::Text(text) => Ok(text.to_string()),
-            other => Err(Error::UnexpectedMessageType(Box::new(other))),
+            DataMessage::Text(text) => Ok(text.to_string()),
+            binary @ DataMessage::Binary(_) => {
+                Err(Error::UnexpectedMessageType(Box::new(binary.into())))
+            }
         }
     }
 
     /// Receive the next data frame during the handshake without decoding.
     ///
-    /// Skips ping/pong protocol messages, returning the next
-    /// [`Message::Text`] or [`Message::Binary`] frame as-is. The peer's
-    /// [`Message::Close`] ends the connection, and is returned as
-    /// [`CloseReason::Peer`] with its frame.
+    /// Returns the next [`DataMessage`] as-is. The peer's [`Message::Close`]
+    /// ends the connection, and is returned as [`CloseReason::Peer`] with its
+    /// frame.
     /// # Errors
     /// - The recorded [`CloseReason`] once the connection has ended (see
     ///   [`HandshakeContext`]), and on every call after that
-    pub async fn recv_raw(&mut self) -> Result<Message, CloseReason> {
+    pub async fn recv_raw(&mut self) -> Result<DataMessage, CloseReason> {
         loop {
             self.check_ended()?;
             match Item::of(self.stream.next().await) {

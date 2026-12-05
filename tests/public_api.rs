@@ -6,6 +6,7 @@ fn reexports_resolve() {
     // Each path must resolve purely through `socketeer::`.
     fn _takes_message(_: socketeer::Message) {}
     fn _takes_bytes(_: socketeer::Bytes) {}
+    fn _takes_utf8_bytes(_: socketeer::Utf8Bytes) {}
     fn _takes_header_map(_: socketeer::http::HeaderMap) {}
     fn _takes_ws_error(_: socketeer::tungstenite::Error) {}
     #[cfg(feature = "mocking")]

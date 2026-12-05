@@ -37,7 +37,9 @@ use tokio_tungstenite::tungstenite::{
 use tracing::{error, instrument, trace};
 
 use crate::stamped::{ClientSocket, LastHeard, kernel_bound};
-use crate::{CLOSE_REPLY_TIMEOUT, CloseReason, Codec, Error, Keepalive, KeepaliveMessage};
+use crate::{
+    CLOSE_REPLY_TIMEOUT, CloseReason, Codec, DataMessage, Error, Keepalive, KeepaliveMessage,
+};
 
 /// A frame to send, paired with a one-shot the loop uses to report the result
 /// of the underlying `sink.send`. `None` for fire-and-forget sends.
@@ -79,7 +81,7 @@ struct End {
 #[derive(Debug, Default)]
 pub(crate) struct EndSlot {
     state: Mutex<SlotState>,
-    held: Mutex<Option<Message>>,
+    held: Mutex<Option<DataMessage>>,
     /// Signalled when a handle begins this side's Close, before it waits for
     /// room in the channel, so the reply bound starts then, even while the
     /// loop is behind a blocked write.
@@ -100,7 +102,7 @@ impl EndSlot {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn held(&self) -> MutexGuard<'_, Option<Message>> {
+    fn held(&self) -> MutexGuard<'_, Option<DataMessage>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -227,7 +229,7 @@ impl ClosePhase {
 pub(crate) struct LoopChannels {
     end_slot: Arc<EndSlot>,
     outgoing: mpsc::Receiver<TxChannelPayload>,
-    inbound: mpsc::Sender<Message>,
+    inbound: mpsc::Sender<DataMessage>,
     phase: ClosePhase,
 }
 
@@ -235,7 +237,7 @@ impl LoopChannels {
     pub(crate) fn new(
         end_slot: Arc<EndSlot>,
         outgoing: mpsc::Receiver<TxChannelPayload>,
-        inbound: mpsc::Sender<Message>,
+        inbound: mpsc::Sender<DataMessage>,
     ) -> Self {
         Self {
             end_slot,
@@ -408,12 +410,12 @@ pub(crate) async fn send_close(
 /// has reported the end, so the stream ends after one error.
 #[derive(Debug)]
 pub(crate) struct Inbound {
-    channel: mpsc::Receiver<Message>,
+    channel: mpsc::Receiver<DataMessage>,
     reported: bool,
 }
 
 impl Inbound {
-    pub(crate) fn new(channel: mpsc::Receiver<Message>) -> Self {
+    pub(crate) fn new(channel: mpsc::Receiver<DataMessage>) -> Self {
         Self {
             channel,
             reported: false,
@@ -436,7 +438,7 @@ impl Inbound {
 pub(crate) async fn recv_raw(
     inbound: &mut Inbound,
     end_slot: &EndSlot,
-) -> Result<Message, CloseReason> {
+) -> Result<DataMessage, CloseReason> {
     match inbound.channel.recv().await {
         Some(message) => {
             #[cfg(feature = "tracing")]
@@ -457,7 +459,7 @@ pub(crate) fn poll_recv_raw(
     inbound: &mut Inbound,
     end_slot: &EndSlot,
     cx: &mut Context<'_>,
-) -> Poll<Option<Result<Message, Error>>> {
+) -> Poll<Option<Result<DataMessage, Error>>> {
     match inbound.channel.poll_recv(cx) {
         Poll::Ready(Some(message)) => Poll::Ready(Some(Ok(message))),
         Poll::Ready(None) => {
@@ -722,7 +724,7 @@ enum Mode {
 /// nothing to do for, or the connection's end. The one classification the
 /// socket loop and [`crate::HandshakeContext`] share.
 pub(crate) enum Item {
-    Data(Message),
+    Data(DataMessage),
     Control,
     End(Ending),
 }
@@ -731,8 +733,7 @@ impl Item {
     pub(crate) fn of(item: InboundItem) -> Self {
         match item {
             Some(Ok(Message::Close(frame))) => Self::End(Ending::Close(frame)),
-            Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => Self::Data(message),
-            Some(Ok(_)) => Self::Control,
+            Some(Ok(message)) => DataMessage::try_from(message).map_or(Self::Control, Self::Data),
             Some(Err(e)) => Self::End(Ending::Failed(e)),
             None => Self::End(Ending::Closed),
         }
@@ -811,7 +812,7 @@ pub(crate) async fn until<F: Future>(by: Option<Instant>, work: F) -> Result<F::
 /// consumer's channel, whether the loop reads, and the peer's liveness.
 struct Reader<'a> {
     stream: &'a mut SocketStream,
-    sender: &'a mpsc::Sender<Message>,
+    sender: &'a mpsc::Sender<DataMessage>,
     end_slot: &'a EndSlot,
     /// `None` without keepalives.
     liveness: Option<Liveness<'a>>,
@@ -865,7 +866,7 @@ impl Reader<'_> {
 
     /// Hand a data frame to the consumer, or hold it in the [`EndSlot`] while
     /// the receive buffer is full.
-    fn deliver(&mut self, frame: Message, phase: ClosePhase) -> LoopState {
+    fn deliver(&mut self, frame: DataMessage, phase: ClosePhase) -> LoopState {
         match self.sender.try_send(frame) {
             Ok(()) => LoopState::Running,
             Err(TrySendError::Closed(_)) => consumer_gone(phase, self.end_slot),
@@ -883,7 +884,7 @@ impl Reader<'_> {
     /// a full timeout from now, since no answer could be read meanwhile.
     fn room(
         &mut self,
-        permit: Result<mpsc::Permit<'_, Message>, SendError<()>>,
+        permit: Result<mpsc::Permit<'_, DataMessage>, SendError<()>>,
         phase: ClosePhase,
     ) -> LoopState {
         self.mode = Mode::Reading;

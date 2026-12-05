@@ -19,7 +19,10 @@ use crate::socket_loop::{
     EndSlot, Inbound, TxChannelPayload, encode_open, normal_close, poll_recv_raw, recv_raw,
     send_close, send_confirmed, send_unconfirmed,
 };
-use crate::{CloseReason, Codec, ConnectOptions, ConnectionHandler, Error, NoopHandler, Socketeer};
+use crate::{
+    CloseReason, Codec, ConnectOptions, ConnectionHandler, DataMessage, Error, NoopHandler,
+    Socketeer,
+};
 
 /// The cloneable send half of a [`Socketeer`](crate::Socketeer), produced by
 /// [`Socketeer::split`](crate::Socketeer::split). Clone it to send from
@@ -190,16 +193,14 @@ where
     /// - The error [`Codec::decode`] returns if the frame does not decode
     pub async fn next_message(&mut self) -> Result<C::Rx, Error> {
         let message = recv_raw(&mut self.receiver, &self.end_slot).await?;
-        self.codec.decode(&message)
+        self.codec.decode(message)
     }
 
-    /// Wait for the next raw [`Message`] without decoding: a [`Message::Text`]
-    /// or [`Message::Binary`] frame, since the connection handles the control
-    /// frames itself.
+    /// Wait for the next [`DataMessage`] without decoding.
     /// # Errors
     /// - The connection's [`CloseReason`] once it has ended and the frames received
     ///   before the end have been delivered
-    pub async fn next_raw_message(&mut self) -> Result<Message, CloseReason> {
+    pub async fn next_raw_message(&mut self) -> Result<DataMessage, CloseReason> {
         recv_raw(&mut self.receiver, &self.end_slot).await
     }
 
@@ -287,6 +288,6 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         poll_recv_raw(&mut this.receiver, &this.end_slot, cx)
-            .map(|frame| frame.map(|result| result.and_then(|message| this.codec.decode(&message))))
+            .map(|frame| frame.map(|result| result.and_then(|message| this.codec.decode(message))))
     }
 }

@@ -12,7 +12,7 @@
 //! - [`JsonCodec`] — `serde_json`, sends as `Message::Text`. Decodes Text or Binary.
 //! - [`MsgPackCodec`] — `rmp-serde`, sends as `Message::Binary`. Behind the
 //!   `msgpack` cargo feature.
-//! - [`RawCodec`] — `Tx = Rx = Message`, no transformation. Useful when you want
+//! - [`RawCodec`] — `Tx = Message`, `Rx = DataMessage`, no transformation. Useful when you want
 //!   the typed [`crate::Socketeer::send`] / [`crate::Socketeer::next_message`]
 //!   path but don't want any (de)serialization.
 //!
@@ -20,10 +20,89 @@
 
 use std::marker::PhantomData;
 
+use bytes::Bytes;
 use serde::{Serialize, de::DeserializeOwned};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use crate::Error;
+
+/// A complete WebSocket data message: what the connection delivers, raw from
+/// [`crate::Socketeer::next_raw_message`],
+/// [`crate::SocketeerRx::next_raw_message`] and
+/// [`crate::HandshakeContext::recv_raw`], or to [`Codec::decode`]. The
+/// connection handles the control frames (Ping, Pong, Close) itself: they are
+/// never returned raw or handed to a codec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataMessage {
+    /// A Text message.
+    Text(Utf8Bytes),
+    /// A Binary message.
+    Binary(Bytes),
+}
+
+impl DataMessage {
+    /// A Text message, as [`Message::text`] builds one.
+    #[must_use]
+    pub fn text(text: impl Into<Utf8Bytes>) -> Self {
+        Self::Text(text.into())
+    }
+
+    /// A Binary message, as [`Message::binary`] builds one.
+    #[must_use]
+    pub fn binary(bytes: impl Into<Bytes>) -> Self {
+        Self::Binary(bytes.into())
+    }
+
+    /// The payload's length in bytes, Text or Binary alike.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Binary(bytes) => bytes.len(),
+        }
+    }
+
+    /// Whether the payload is empty, Text or Binary alike.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The payload as bytes, Text or Binary alike (a Text payload is its
+    /// UTF-8 encoding), without copying.
+    #[must_use]
+    pub fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Text(text) => text.into(),
+            Self::Binary(bytes) => bytes,
+        }
+    }
+}
+
+impl From<DataMessage> for Message {
+    fn from(message: DataMessage) -> Self {
+        match message {
+            DataMessage::Text(text) => Self::Text(text),
+            DataMessage::Binary(bytes) => Self::Binary(bytes),
+        }
+    }
+}
+
+/// A [`Message::Text`] or [`Message::Binary`] converts to the same
+/// [`DataMessage`]. Anything else is handed back as the error: a control
+/// frame ([`Message::Ping`], [`Message::Pong`], [`Message::Close`]) or a raw
+/// [`Message::Frame`], whatever its opcode.
+impl TryFrom<Message> for DataMessage {
+    type Error = Message;
+
+    fn try_from(message: Message) -> Result<Self, Self::Error> {
+        match message {
+            Message::Text(text) => Ok(Self::Text(text)),
+            Message::Binary(bytes) => Ok(Self::Binary(bytes)),
+            control => Err(control),
+        }
+    }
+}
 
 /// Encodes outgoing values into WebSocket messages and decodes incoming messages
 /// into typed values.
@@ -44,13 +123,13 @@ pub trait Codec: Send + Sync + 'static {
     ///   [`Error::Codec`]; [`RawCodec`] never fails.
     fn encode(&self, value: &Self::Tx) -> Result<Message, Error>;
 
-    /// Decode a WebSocket [`Message`] into a value of [`Self::Rx`].
+    /// Decode a [`DataMessage`] into a value of [`Self::Rx`].
     /// # Errors
     /// - If the message cannot be decoded. The stock codecs return
     ///   [`Error::Codec`] for a payload that does not deserialize, and
-    ///   [`Error::UnexpectedMessageType`] for a frame type they do not decode;
+    ///   [`Error::UnexpectedMessageType`] for a kind of message they do not decode;
     ///   [`RawCodec`] never fails.
-    fn decode(&self, frame: &Message) -> Result<Self::Rx, Error>;
+    fn decode(&self, message: DataMessage) -> Result<Self::Rx, Error>;
 }
 
 /// JSON codec backed by `serde_json`.
@@ -101,15 +180,14 @@ where
         Ok(Message::Text(text.into()))
     }
 
-    fn decode(&self, frame: &Message) -> Result<Self::Rx, Error> {
-        match frame {
-            Message::Text(text) => {
-                serde_json::from_str(text).map_err(|e| Error::Codec(Box::new(e)))
+    fn decode(&self, message: DataMessage) -> Result<Self::Rx, Error> {
+        match message {
+            DataMessage::Text(text) => {
+                serde_json::from_str(&text).map_err(|e| Error::Codec(Box::new(e)))
             }
-            Message::Binary(bytes) => {
-                serde_json::from_slice(bytes).map_err(|e| Error::Codec(Box::new(e)))
+            DataMessage::Binary(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| Error::Codec(Box::new(e)))
             }
-            other => Err(Error::UnexpectedMessageType(Box::new(other.clone()))),
         }
     }
 }
@@ -167,17 +245,18 @@ where
         Ok(Message::Binary(bytes.into()))
     }
 
-    fn decode(&self, frame: &Message) -> Result<Self::Rx, Error> {
-        match frame {
-            Message::Binary(bytes) => {
-                rmp_serde::from_slice(bytes).map_err(|e| Error::Codec(Box::new(e)))
+    fn decode(&self, message: DataMessage) -> Result<Self::Rx, Error> {
+        match message {
+            DataMessage::Binary(bytes) => {
+                rmp_serde::from_slice(&bytes).map_err(|e| Error::Codec(Box::new(e)))
             }
-            other => Err(Error::UnexpectedMessageType(Box::new(other.clone()))),
+            text @ DataMessage::Text(_) => Err(Error::UnexpectedMessageType(Box::new(text.into()))),
         }
     }
 }
 
-/// Identity codec — `Tx` and `Rx` are both [`Message`], no (de)serialization.
+/// Identity codec — `Tx` is [`Message`] and `Rx` is [`DataMessage`], no
+/// (de)serialization.
 ///
 /// Useful when you want to drive the typed [`crate::Socketeer::send`] /
 /// [`crate::Socketeer::next_message`] API without any encoding step, e.g. for
@@ -195,27 +274,42 @@ impl RawCodec {
 
 impl Codec for RawCodec {
     type Tx = Message;
-    type Rx = Message;
+    type Rx = DataMessage;
 
     fn encode(&self, value: &Self::Tx) -> Result<Message, Error> {
         Ok(value.clone())
     }
 
-    fn decode(&self, frame: &Message) -> Result<Self::Rx, Error> {
-        Ok(frame.clone())
+    fn decode(&self, message: DataMessage) -> Result<Self::Rx, Error> {
+        Ok(message)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct TestMsg {
         id: u32,
         name: String,
+    }
+
+    #[test]
+    fn data_message_constructors_build_each_kind() {
+        assert_eq!(
+            DataMessage::text("hi"),
+            DataMessage::Text(Utf8Bytes::from_static("hi"))
+        );
+        assert_eq!(
+            DataMessage::text(String::from("hi")),
+            DataMessage::Text(Utf8Bytes::from_static("hi"))
+        );
+        assert_eq!(
+            DataMessage::binary(vec![1u8, 2]),
+            DataMessage::Binary(Bytes::from_static(&[1, 2]))
+        );
     }
 
     fn sample() -> TestMsg {
@@ -240,7 +334,7 @@ mod tests {
     fn json_codec_round_trips_text() {
         let codec: JsonCodec<TestMsg, TestMsg> = JsonCodec::new();
         let frame = codec.encode(&sample()).unwrap();
-        assert_eq!(codec.decode(&frame).unwrap(), sample());
+        assert_eq!(codec.decode(data(frame)).unwrap(), sample());
     }
 
     #[test]
@@ -248,24 +342,14 @@ mod tests {
         // Some servers (e.g. legacy Socketeer behavior) ship JSON inside Binary frames.
         let codec: JsonCodec<TestMsg, TestMsg> = JsonCodec::new();
         let bytes = serde_json::to_vec(&sample()).unwrap();
-        let decoded = codec.decode(&Message::Binary(bytes.into())).unwrap();
+        let decoded = codec.decode(DataMessage::Binary(bytes.into())).unwrap();
         assert_eq!(decoded, sample());
-    }
-
-    #[test]
-    fn json_codec_rejects_ping_frame() {
-        let codec: JsonCodec<TestMsg, TestMsg> = JsonCodec::new();
-        let result = codec.decode(&Message::Ping(Bytes::new()));
-        assert!(matches!(
-            result.unwrap_err(),
-            Error::UnexpectedMessageType(_)
-        ));
     }
 
     #[test]
     fn json_codec_surfaces_decode_failure_as_codec_error() {
         let codec: JsonCodec<TestMsg, TestMsg> = JsonCodec::new();
-        let result = codec.decode(&Message::Text("not json".into()));
+        let result = codec.decode(DataMessage::Text("not json".into()));
         assert!(matches!(result.unwrap_err(), Error::Codec(_)));
     }
 
@@ -282,14 +366,14 @@ mod tests {
     fn msgpack_codec_round_trips_binary() {
         let codec: MsgPackCodec<TestMsg, TestMsg> = MsgPackCodec::new();
         let frame = codec.encode(&sample()).unwrap();
-        assert_eq!(codec.decode(&frame).unwrap(), sample());
+        assert_eq!(codec.decode(data(frame)).unwrap(), sample());
     }
 
     #[cfg(feature = "msgpack")]
     #[test]
     fn msgpack_codec_rejects_text_frame() {
         let codec: MsgPackCodec<TestMsg, TestMsg> = MsgPackCodec::new();
-        let result = codec.decode(&Message::Text("not msgpack".into()));
+        let result = codec.decode(DataMessage::Text("not msgpack".into()));
         assert!(matches!(
             result.unwrap_err(),
             Error::UnexpectedMessageType(_)
@@ -300,7 +384,7 @@ mod tests {
     #[test]
     fn msgpack_codec_surfaces_decode_failure_as_codec_error() {
         let codec: MsgPackCodec<TestMsg, TestMsg> = MsgPackCodec::new();
-        let result = codec.decode(&Message::Binary(Bytes::from_static(b"not msgpack")));
+        let result = codec.decode(DataMessage::Binary(Bytes::from_static(b"not msgpack")));
         assert!(matches!(result.unwrap_err(), Error::Codec(_)));
     }
 
@@ -309,7 +393,6 @@ mod tests {
         let codec = RawCodec::new();
         let frame = Message::Text("raw text".into());
         assert_eq!(codec.encode(&frame).unwrap(), frame);
-        assert_eq!(codec.decode(&frame).unwrap(), frame);
     }
 
     #[test]
@@ -317,15 +400,69 @@ mod tests {
         let codec = RawCodec::new();
         let frame = Message::Binary(Bytes::from_static(b"raw bytes"));
         assert_eq!(codec.encode(&frame).unwrap(), frame);
-        assert_eq!(codec.decode(&frame).unwrap(), frame);
     }
 
     #[test]
     fn raw_codec_passes_protocol_frames_through() {
-        // RawCodec doesn't filter — Ping/Pong/Close round-trip unchanged.
+        // RawCodec's encode doesn't filter: a Ping goes out unchanged.
         let codec = RawCodec::new();
         let frame = Message::Ping(Bytes::from_static(b"ping"));
-        assert_eq!(codec.decode(&frame).unwrap(), frame);
+        assert_eq!(codec.encode(&frame).unwrap(), frame);
+    }
+
+    #[test]
+    fn raw_codec_decodes_to_the_same_data_message() {
+        let message = DataMessage::Binary(Bytes::from_static(b"raw"));
+        assert_eq!(RawCodec::new().decode(message.clone()).unwrap(), message);
+    }
+
+    #[test]
+    fn data_message_converts_back_to_the_same_message() {
+        assert_eq!(
+            Message::from(DataMessage::Text("hi".into())),
+            Message::Text("hi".into())
+        );
+        assert_eq!(
+            Message::from(DataMessage::Binary(Bytes::from_static(b"\x01"))),
+            Message::Binary(Bytes::from_static(b"\x01")),
+        );
+    }
+
+    #[test]
+    fn a_data_frame_converts_to_the_same_data_message() {
+        assert_eq!(
+            DataMessage::try_from(Message::Text("hi".into())),
+            Ok(DataMessage::Text("hi".into()))
+        );
+        assert_eq!(
+            DataMessage::try_from(Message::Binary(Bytes::from_static(b"\x01"))),
+            Ok(DataMessage::Binary(Bytes::from_static(b"\x01")))
+        );
+    }
+
+    #[test]
+    fn a_data_message_reads_as_its_payload_bytes_whatever_its_kind() {
+        let text = DataMessage::Text("hé".into());
+        assert_eq!(text.len(), 3);
+        assert!(!text.is_empty());
+        assert_eq!(text.into_bytes(), Bytes::from_static("hé".as_bytes()));
+        let binary = DataMessage::Binary(Bytes::new());
+        assert_eq!(binary.len(), 0);
+        assert!(binary.is_empty());
+        assert_eq!(binary.into_bytes(), Bytes::new());
+    }
+
+    #[test]
+    fn a_control_frame_is_handed_back() {
+        let ping = Message::Ping(Bytes::from_static(b"ping"));
+        assert_eq!(DataMessage::try_from(ping.clone()), Err(ping));
+        let close = Message::Close(None);
+        assert_eq!(DataMessage::try_from(close.clone()), Err(close));
+    }
+
+    /// The data message an encoded frame carries.
+    fn data(frame: Message) -> DataMessage {
+        DataMessage::try_from(frame).expect("a data frame")
     }
 
     // The codecs are `Copy`, so `let _ = c.clone();` would normally be
