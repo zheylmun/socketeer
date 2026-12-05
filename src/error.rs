@@ -63,7 +63,14 @@ pub enum CloseReason {
     /// [`Socketeer::close`](crate::Socketeer::close) or
     /// [`SocketeerTx::close`](crate::SocketeerTx::close)), and the peer's
     /// Close came back, completing the closing handshake.
-    Local,
+    #[non_exhaustive]
+    Local {
+        /// The [`CloseFrame`] the peer answered with, if any. A peer that
+        /// rejected this side's Close says so here, such as with
+        /// [`CloseCode::Protocol`](tungstenite::protocol::frame::coding::CloseCode::Protocol)
+        /// for a code this side may not send.
+        reply: Option<CloseFrame>,
+    },
     /// This side's close has begun and its end is not yet known: what a send
     /// is refused with, at once, from the moment any handle's close begins,
     /// or a [`Message::Close`] is sent raw, until the connection ends. It is
@@ -123,14 +130,14 @@ impl CloseReason {
     /// is not.
     #[must_use]
     pub fn is_graceful(&self) -> bool {
-        matches!(self, Self::Local | Self::Peer { .. })
+        matches!(self, Self::Local { .. } | Self::Peer { .. })
     }
 }
 
 impl fmt::Display for CloseReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Local => f.write_str("closed by this side"),
+            Self::Local { .. } => f.write_str("closed by this side"),
             Self::Closing => f.write_str("this side is closing"),
             Self::CloseUnanswered { sent: true } => {
                 f.write_str("closed by this side, unanswered by the peer")

@@ -494,7 +494,7 @@ async fn test_handshake_close_fails_connect_with_its_reason() {
         matches!(
             &result,
             Err(Error::Closed {
-                reason: CloseReason::Local
+                reason: CloseReason::Local { .. }
             })
         ),
         "got {:?}",
@@ -1380,7 +1380,7 @@ async fn assert_ends_local<const N: usize>(
         );
     }
     assert!(
-        matches!(rx.close_reason(), Some(CloseReason::Local)),
+        matches!(rx.close_reason(), Some(CloseReason::Local { .. })),
         "got {:?}",
         rx.close_reason()
     );
@@ -1408,7 +1408,7 @@ async fn tx_close_reason(
     }
     assert_eq!(
         closed.is_ok(),
-        matches!(tx.close_reason(), Some(CloseReason::Local))
+        matches!(tx.close_reason(), Some(CloseReason::Local { .. }))
     );
     tx.close_reason()
 }
@@ -1417,7 +1417,10 @@ async fn tx_close_reason(
 #[tokio::test]
 async fn test_answered_close_is_local() {
     let reason = tx_close_reason(get_mock_address(echo_server).await, interval_options()).await;
-    assert!(matches!(reason, Some(CloseReason::Local)), "got {reason:?}");
+    assert!(
+        matches!(reason, Some(CloseReason::Local { .. })),
+        "got {reason:?}"
+    );
 }
 
 /// A send after this side's close returns fails with the reason the
@@ -1499,7 +1502,7 @@ async fn test_send_after_the_end_reports_the_end_before_encoding() {
             matches!(
                 sent,
                 Err(Error::Closed {
-                    reason: CloseReason::Local
+                    reason: CloseReason::Local { .. }
                 })
             ),
             "send after the end returned {sent:?}"
@@ -1770,7 +1773,10 @@ async fn test_close_sent_as_a_raw_frame_ends_local() {
         .expect("hung");
     assert!(end.is_err(), "got {end:?}");
     let reason = socketeer.close_reason();
-    assert!(matches!(reason, Some(CloseReason::Local)), "got {reason:?}");
+    assert!(
+        matches!(reason, Some(CloseReason::Local { .. })),
+        "got {reason:?}"
+    );
 }
 
 /// A peer that ends the connection without answering this side's Close
@@ -2710,7 +2716,7 @@ async fn test_unconfirmed_send_after_close_is_refused() {
         matches!(
             late,
             Err(Error::Closed {
-                reason: CloseReason::Local
+                reason: CloseReason::Local { .. }
             })
         ),
         "got {late:?}"
@@ -2757,7 +2763,7 @@ async fn test_cancelled_close_still_ends_the_connection() {
         .is_some()
     {}
     assert!(
-        matches!(tx.close_reason(), Some(CloseReason::Local)),
+        matches!(tx.close_reason(), Some(CloseReason::Local { .. })),
         "got {:?}",
         tx.close_reason()
     );
@@ -2791,7 +2797,7 @@ async fn test_raw_close_begins_this_sides_close() {
         .expect("close hung");
     assert!(closed.is_ok(), "got {closed:?}");
     assert!(
-        matches!(rx.close_reason(), Some(CloseReason::Local)),
+        matches!(rx.close_reason(), Some(CloseReason::Local { .. })),
         "returned before the end: {:?}",
         rx.close_reason()
     );
@@ -2891,7 +2897,7 @@ async fn test_close_after_backpressure_keeps_the_frames_before_the_reply() {
     closing.await.unwrap().unwrap();
     assert_eq!(received.len(), support::BURST_FRAMES, "got {received:?}");
     assert!(
-        matches!(rx.close_reason(), Some(CloseReason::Local)),
+        matches!(rx.close_reason(), Some(CloseReason::Local { .. })),
         "got {:?}",
         rx.close_reason()
     );
@@ -3987,7 +3993,9 @@ async fn test_a_close_begun_then_the_receiver_dropped_ends_local() {
         outcomes.push(format!("{result:?}/{:?}", tx.close_reason()));
     }
     assert!(
-        outcomes.iter().all(|o| o == "Ok(())/Some(Local)"),
+        outcomes
+            .iter()
+            .all(|o| o.starts_with("Ok(())/Some(Local {")),
         "outcomes: {outcomes:?}"
     );
 }
@@ -4431,7 +4439,7 @@ async fn test_close_with_sends_its_frame_and_waits_for_the_answer() {
             let (tx, rx) = socketeer.split();
             let closed = tx.close_with(frame).await;
             assert!(
-                matches!(rx.close_reason(), Some(CloseReason::Local)),
+                matches!(rx.close_reason(), Some(CloseReason::Local { .. })),
                 "got {:?}",
                 rx.close_reason()
             );
@@ -4620,4 +4628,49 @@ async fn test_a_dropped_close_ends_within_the_reply_bound_when_the_answer_blocks
             .all(|ended| *ended <= DROPPED_CLOSE_BOUND + Duration::from_millis(300)),
         "the connection outlived the {DROPPED_CLOSE_BOUND:?} reply bound: {ends:?}"
     );
+}
+
+/// `Local` carries the peer's answer, so a peer that rejects this side's
+/// Close (tungstenite answers a code that may not be sent with
+/// `Protocol`) is told apart from one that accepts it.
+#[tokio::test]
+async fn test_local_carries_the_peers_answer() {
+    use socketeer::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+    for (sent, answered) in [
+        (CloseCode::Library(4000), CloseCode::Library(4000)),
+        (CloseCode::Abnormal, CloseCode::Protocol),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let options = ConnectOptions::builder().no_keepalive().build();
+        let socketeer: Socketeer<RawCodec> =
+            Socketeer::connect_with(&format!("ws://{address}"), options)
+                .await
+                .unwrap();
+        let (tx, rx) = socketeer.split();
+        let closed = timeout(
+            Duration::from_secs(10),
+            tx.close_with(CloseFrame {
+                code: sent,
+                reason: "done here".into(),
+            }),
+        )
+        .await
+        .expect("close hung");
+        assert!(closed.is_ok(), "got {closed:?}");
+        let reason = rx.close_reason();
+        assert!(
+            matches!(
+                &reason,
+                Some(CloseReason::Local { reply: Some(CloseFrame { code, .. }), .. })
+                    if *code == answered
+            ),
+            "sent {sent:?}, got {reason:?}"
+        );
+    }
 }

@@ -3,7 +3,8 @@ use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::socket_loop::{
-    EndBounds, Item, SocketSink, SocketStream, answer_close, close_message, encode_open, until,
+    EndBounds, Ending, Item, SocketSink, SocketStream, answer_close, close_message, encode_open,
+    until,
 };
 use crate::{CloseReason, Codec, Error};
 
@@ -116,13 +117,14 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
             loop {
                 match Item::of(stream.next().await) {
                     Item::Data(_) | Item::Control => {}
-                    Item::End(ending) => return ending.is_close(),
+                    Item::End(Ending::Close(reply)) => return Some(reply),
+                    Item::End(_) => return None,
                 }
             }
         })
         .await;
-        if answered == Ok(true) {
-            self.ended = Some(CloseReason::Local);
+        if let Ok(Some(reply)) = answered {
+            self.ended = Some(CloseReason::Local { reply });
         }
     }
 

@@ -1305,7 +1305,7 @@ pub(crate) fn is_close(message: &Message) -> bool {
 /// its Close goes out, whatever ends the connection first is the reason.
 fn final_reason(reason: CloseReason, phase: ClosePhase) -> CloseReason {
     match reason {
-        CloseReason::Peer { .. } if phase.sent() => CloseReason::Local,
+        CloseReason::Peer { frame } if phase.sent() => CloseReason::Local { reply: frame },
         _ if phase.sent() => phase.unanswered(),
         reason => reason,
     }
@@ -1484,11 +1484,11 @@ mod tests {
         let exited = tokio::spawn(exit_with_queued_payload(
             receiver,
             Arc::clone(&end_slot),
-            CloseReason::Local,
+            CloseReason::Local { reply: None },
         ));
         let result = send_confirmed(&sender, &end_slot, Message::Close(None)).await;
         exited.await.unwrap();
-        assert!(matches!(result, Err(CloseReason::Local)));
+        assert!(matches!(result, Err(CloseReason::Local { .. })));
     }
 
     /// A close method succeeds when its Close was queued at a graceful end.
@@ -1554,7 +1554,7 @@ mod tests {
 
     #[test]
     fn only_a_close_by_either_side_is_graceful() {
-        assert!(CloseReason::Local.is_graceful());
+        assert!(CloseReason::Local { reply: None }.is_graceful());
         assert!(CloseReason::Peer { frame: None }.is_graceful());
         assert!(!CloseReason::Closing.is_graceful());
         assert!(!CloseReason::KeepaliveTimeout.is_graceful());
@@ -1645,9 +1645,9 @@ mod tests {
     #[test]
     fn the_first_recorded_reason_stays() {
         let slot = EndSlot::default();
-        slot.record(CloseReason::Local, &mut mpsc::channel(1).1);
+        slot.record(CloseReason::Local { reply: None }, &mut mpsc::channel(1).1);
         slot.record(failed(), &mut mpsc::channel(1).1);
-        assert!(matches!(slot.reason(), Some(CloseReason::Local)));
+        assert!(matches!(slot.reason(), Some(CloseReason::Local { .. })));
     }
 
     /// A socket time-out with a keepalive timeout set is the keepalive
