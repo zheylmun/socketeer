@@ -1,4 +1,12 @@
 #![doc = include_str!("../README.md")]
+// The README names `MsgPackCodec`, which exists only with `msgpack`; link it
+// to docs.rs without the feature.
+#![doc = ""]
+#![cfg_attr(feature = "msgpack", doc = "[`MsgPackCodec`]: crate::MsgPackCodec")]
+#![cfg_attr(
+    not(feature = "msgpack"),
+    doc = "[`MsgPackCodec`]: https://docs.rs/socketeer/latest/socketeer/struct.MsgPackCodec.html"
+)]
 #![deny(missing_docs)]
 mod codec;
 mod config;
@@ -69,7 +77,7 @@ pub const CLOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// - `C`: A [`Codec`] that defines the connection's `Tx` and `Rx` types and how
 ///   they map to WebSocket frames. Use [`JsonCodec`] for the common case,
-///   `MsgPackCodec` (behind the `msgpack` feature) for `MessagePack`, or
+///   [`MsgPackCodec`] (behind the `msgpack` feature) for `MessagePack`, or
 ///   [`RawCodec`] to send and receive each [`DataMessage`] as it is.
 /// - `Handler`: A [`ConnectionHandler`] for lifecycle hooks (auth, subscriptions).
 ///   Defaults to [`NoopHandler`] for the simple case.
@@ -78,6 +86,12 @@ pub const CLOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   transient consumer slowdowns so backpressure (which holds one frame and
 ///   relies on keepalives to stay alive) engages only under sustained overload;
 ///   tune it for your feed's burstiness.
+///
+#[cfg_attr(feature = "msgpack", doc = "[`MsgPackCodec`]: crate::MsgPackCodec")]
+#[cfg_attr(
+    not(feature = "msgpack"),
+    doc = "[`MsgPackCodec`]: https://docs.rs/socketeer/latest/socketeer/struct.MsgPackCodec.html"
+)]
 pub struct Socketeer<C: Codec, Handler = NoopHandler, const CHANNEL_SIZE: usize = 256>
 where
     Handler: ConnectionHandler<C>,
