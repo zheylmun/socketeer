@@ -15,7 +15,7 @@ pub use bytes::Bytes;
 pub use codec::MsgPackCodec;
 pub use codec::{Codec, DataMessage, DecodeError, EncodeError, JsonCodec, RawCodec};
 pub use config::{ConnectOptions, ConnectOptionsBuilder, Keepalive, KeepaliveMessage};
-pub use error::{CloseReason, Error};
+pub use error::{CloseReason, Error, RecvError, SendError};
 pub use handler::{ConnectionHandler, HandshakeContext, NoopHandler};
 #[cfg(all(feature = "mocking", feature = "msgpack"))]
 pub use mock_server::msgpack_echo_server;
@@ -107,20 +107,19 @@ where
 
 /// Yields each inbound message, decoded, and ends when the connection does,
 /// as [`CloseReason`] sets out. The reason is then available from
-/// [`Socketeer::close_reason`].
+/// [`Socketeer::close_reason`]. A message that does not decode is yielded as
+/// [`RecvError::Decode`], and the stream goes on.
 impl<C: Codec + Unpin, Handler, const CHANNEL_SIZE: usize> Stream
     for Socketeer<C, Handler, CHANNEL_SIZE>
 where
     Handler: ConnectionHandler<C> + Unpin,
 {
-    type Item = Result<C::Rx, Error>;
+    type Item = Result<C::Rx, RecvError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         poll_recv_raw(&mut this.receiver, &this.end_slot, cx).map(|frame| {
-            frame.map(|result| {
-                result.and_then(|message| this.codec.decode(message).map_err(Error::from))
-            })
+            frame.map(|result| result.and_then(|message| Ok(this.codec.decode(message)?)))
         })
     }
 }
@@ -290,11 +289,11 @@ where
     ///
     /// # Errors
     ///
-    /// - [`Error::Closed`] once the connection has ended and the frames received
+    /// - [`RecvError::Closed`] once the connection has ended and the frames received
     ///   before the end have been delivered, with its [`CloseReason`]
-    /// - [`Error::Decode`] with the [`DecodeError`] [`Codec::decode`] returns, if the message does not decode
+    /// - [`RecvError::Decode`] with the [`DecodeError`] [`Codec::decode`] returns, if the message does not decode
     #[cfg_attr(feature = "tracing", instrument(skip(self)))]
-    pub async fn next_message(&mut self) -> Result<C::Rx, Error> {
+    pub async fn next_message(&mut self) -> Result<C::Rx, RecvError> {
         let message = recv_raw(&mut self.receiver, &self.end_slot).await?;
         Ok(self.codec.decode(message)?)
     }
@@ -304,11 +303,11 @@ where
     ///
     /// # Errors
     ///
-    /// - [`Error::Encode`] with the [`EncodeError`] [`Codec::encode`] returns, if the value does not encode while the connection is open
-    /// - [`Error::Closed`] once the connection has ended, with its [`CloseReason`],
+    /// - [`SendError::Encode`] with the [`EncodeError`] [`Codec::encode`] returns, if the value does not encode while the connection is open
+    /// - [`SendError::Closed`] once the connection has ended, with its [`CloseReason`],
     ///   or, once this side began closing, at once with [`CloseReason::Closing`]
     #[cfg_attr(feature = "tracing", instrument(skip(self, message)))]
-    pub async fn send(&self, message: C::Tx) -> Result<(), Error> {
+    pub async fn send(&self, message: C::Tx) -> Result<(), SendError> {
         let encoded = encode_open(self.end_slot.ensure_open(), &self.codec, &message)?;
         Ok(self.send_raw(encoded).await?)
     }

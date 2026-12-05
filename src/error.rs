@@ -6,8 +6,9 @@ use thiserror::Error;
 use crate::{DecodeError, EncodeError};
 use tokio_tungstenite::tungstenite::{self, protocol::CloseFrame};
 
-/// Error type for the Socketeer library.
-/// This type is used to represent all possible external errors that can occur when using the Socketeer library.
+/// The error of connecting, reconnecting and the
+/// [`ConnectionHandler`](crate::ConnectionHandler)'s handshake. Typed sends
+/// and receives return [`SendError`] and [`RecvError`], which convert into it.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -22,15 +23,19 @@ pub enum Error {
     },
     /// Connecting failed: the request could not be built or sent, or the
     /// WebSocket upgrade was refused. Once connected, a failing socket ends
-    /// the connection as [`Error::Closed`] with
-    /// [`CloseReason::Socket`].
+    /// the connection with [`CloseReason::Socket`].
     #[error("WebSocket connect failed")]
     Connect(#[source] tungstenite::Error),
-    /// The connection has ended, or, for a send, this side has begun closing
-    /// it (see [`CloseReason::Closing`]).
+    /// The connection ended while connecting or during the
+    /// [`ConnectionHandler`](crate::ConnectionHandler)'s handshake, or a typed
+    /// method's [`SendError::Closed`] or [`RecvError::Closed`] was converted
+    /// into an [`Error`](enum@Error) (as `?` does). A converted send may
+    /// carry [`CloseReason::Closing`]: this side has begun closing, and the
+    /// connection has not ended yet.
     #[error("WebSocket closed")]
     Closed {
-        /// Why the connection ended.
+        /// Why the connection ended, or, from a converted send,
+        /// [`CloseReason::Closing`].
         #[from]
         reason: CloseReason,
     },
@@ -42,17 +47,115 @@ pub enum Error {
     Decode(#[from] DecodeError),
 }
 
+/// Why a typed send failed: what [`Socketeer::send`](crate::Socketeer::send),
+/// [`SocketeerTx::send`](crate::SocketeerTx::send),
+/// [`SocketeerTx::send_unconfirmed`](crate::SocketeerTx::send_unconfirmed)
+/// and [`HandshakeContext::send`](crate::HandshakeContext::send) return.
+/// Converts into [`Error`](enum@Error), so `?` into it works.
+#[derive(Debug, Error)]
+pub enum SendError {
+    /// The connection has ended, or this side has begun closing it (see
+    /// [`CloseReason::Closing`]).
+    #[error("WebSocket closed")]
+    Closed {
+        /// Why the connection ended, or [`CloseReason::Closing`].
+        #[from]
+        reason: CloseReason,
+    },
+    /// The connection's [`Codec`](crate::Codec) could not encode the value.
+    #[error(transparent)]
+    Encode(#[from] EncodeError),
+}
+
+/// Why a typed receive failed: what
+/// [`Socketeer::next_message`](crate::Socketeer::next_message),
+/// [`SocketeerRx::next_message`](crate::SocketeerRx::next_message),
+/// [`HandshakeContext::recv`](crate::HandshakeContext::recv) and
+/// [`HandshakeContext::recv_text`](crate::HandshakeContext::recv_text) return,
+/// and the error a [`Stream`](futures::Stream) of messages yields. Converts
+/// into [`Error`](enum@Error), so `?` into it works.
+#[derive(Debug, Error)]
+pub enum RecvError {
+    /// The connection has ended.
+    #[error("WebSocket closed")]
+    Closed {
+        /// Why the connection ended.
+        #[from]
+        reason: CloseReason,
+    },
+    /// A received message could not be decoded.
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+}
+
+impl Error {
+    /// Why the connection ended, or [`CloseReason::Closing`] from a converted
+    /// send, for [`Error::Closed`]; `None` for every other variant. `Closing`
+    /// means this side is closing and the connection has not ended yet.
+    #[must_use]
+    pub fn close_reason(&self) -> Option<&CloseReason> {
+        match self {
+            Self::Closed { reason } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+impl SendError {
+    /// Why the connection ended, or [`CloseReason::Closing`], for
+    /// [`SendError::Closed`]; `None` for every other variant. `Closing` means
+    /// this side is closing and the connection has not ended yet.
+    #[must_use]
+    pub fn close_reason(&self) -> Option<&CloseReason> {
+        match self {
+            Self::Closed { reason } => Some(reason),
+            Self::Encode(_) => None,
+        }
+    }
+}
+
+impl RecvError {
+    /// Why the connection ended, for [`RecvError::Closed`]; `None` for every
+    /// other variant.
+    #[must_use]
+    pub fn close_reason(&self) -> Option<&CloseReason> {
+        match self {
+            Self::Closed { reason } => Some(reason),
+            Self::Decode(_) => None,
+        }
+    }
+}
+
+impl From<SendError> for Error {
+    fn from(error: SendError) -> Self {
+        match error {
+            SendError::Closed { reason } => Self::Closed { reason },
+            SendError::Encode(error) => Self::Encode(error),
+        }
+    }
+}
+
+impl From<RecvError> for Error {
+    fn from(error: RecvError) -> Self {
+        match error {
+            RecvError::Closed { reason } => Self::Closed { reason },
+            RecvError::Decode(error) => Self::Decode(error),
+        }
+    }
+}
+
 /// Why a connection ended.
 ///
 /// Once a connection ends, every handle reports the same reason (a send
 /// refused before then reports [`CloseReason::Closing`]; see it):
 /// - each method returns it: bare from a method whose only failure is the
-///   end, and as [`Error::Closed`] from one that also runs the codec.
+///   end, and as [`SendError::Closed`] or [`RecvError::Closed`] from one
+///   that also runs the codec.
 ///   Receiving first delivers the frames that arrived before the end;
 /// - the close methods succeed when it [`is_graceful`](Self::is_graceful);
 /// - a [`Stream`](futures::Stream) of messages yields those earlier frames,
 ///   then ends at once on a graceful end, or after one
-///   [`Error::Closed`] otherwise;
+///   [`RecvError::Closed`] otherwise;
 /// - [`Socketeer::close_reason`](crate::Socketeer::close_reason),
 ///   [`SocketeerTx::close_reason`](crate::SocketeerTx::close_reason) and
 ///   [`SocketeerRx::close_reason`](crate::SocketeerRx::close_reason) give it
@@ -81,7 +184,10 @@ pub enum CloseReason {
     /// [`SocketeerTx::close_reason`](crate::SocketeerTx::close_reason) and
     /// [`SocketeerRx::close_reason`](crate::SocketeerRx::close_reason) returns
     /// it, and it is not graceful, since the close may still end
-    /// [`CloseReason::CloseUnanswered`].
+    /// [`CloseReason::CloseUnanswered`]. A refused send's error does carry
+    /// it: [`SendError::close_reason`], and [`Error::close_reason`] on a send
+    /// converted into [`Error`](enum@Error), return `Some(&Closing)` while
+    /// the connection is still open, so `Some` there does not mean it ended.
     Closing,
     /// A close this side began ended without the peer's answer: the reply
     /// bound (see [`CLOSE_REPLY_TIMEOUT`](crate::CLOSE_REPLY_TIMEOUT))
@@ -163,5 +269,61 @@ impl std::error::Error for CloseReason {
             Self::Socket(error) => Some(error.as_ref()),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_reason_is_the_reason_of_a_closed_error_only() {
+        let send = SendError::Closed {
+            reason: CloseReason::Closing,
+        };
+        assert!(matches!(send.close_reason(), Some(CloseReason::Closing)));
+        let encode = SendError::Encode(EncodeError::Custom("no".into()));
+        assert!(encode.close_reason().is_none());
+
+        let recv = RecvError::Closed {
+            reason: CloseReason::Dropped,
+        };
+        assert!(matches!(recv.close_reason(), Some(CloseReason::Dropped)));
+        let decode = RecvError::Decode(DecodeError::Custom("no".into()));
+        assert!(decode.close_reason().is_none());
+
+        let error = Error::from(recv);
+        assert!(matches!(error.close_reason(), Some(CloseReason::Dropped)));
+        assert!(Error::from(decode).close_reason().is_none());
+    }
+
+    #[test]
+    fn a_send_error_converts_to_the_matching_error() {
+        let closed = Error::from(SendError::Closed {
+            reason: CloseReason::Dropped,
+        });
+        assert!(matches!(
+            closed,
+            Error::Closed {
+                reason: CloseReason::Dropped
+            }
+        ));
+        let encode = Error::from(SendError::Encode(EncodeError::Custom("x".into())));
+        assert!(matches!(encode, Error::Encode(EncodeError::Custom(_))));
+    }
+
+    #[test]
+    fn a_recv_error_converts_to_the_matching_error() {
+        let closed = Error::from(RecvError::Closed {
+            reason: CloseReason::Dropped,
+        });
+        assert!(matches!(
+            closed,
+            Error::Closed {
+                reason: CloseReason::Dropped
+            }
+        ));
+        let decode = Error::from(RecvError::Decode(DecodeError::Custom("x".into())));
+        assert!(matches!(decode, Error::Decode(DecodeError::Custom(_))));
     }
 }

@@ -19,7 +19,7 @@ use tokio::{
     select,
     sync::{
         Notify, mpsc,
-        mpsc::error::{SendError, TrySendError},
+        mpsc::error::{SendError as ChannelClosed, TrySendError},
         oneshot,
     },
     task::coop,
@@ -38,7 +38,8 @@ use tracing::{error, instrument, trace};
 
 use crate::stamped::{ClientSocket, LastHeard, kernel_bound};
 use crate::{
-    CLOSE_REPLY_TIMEOUT, CloseReason, Codec, DataMessage, Error, Keepalive, KeepaliveMessage,
+    CLOSE_REPLY_TIMEOUT, CloseReason, Codec, DataMessage, Keepalive, KeepaliveMessage, RecvError,
+    SendError,
 };
 
 /// A frame to send, paired with a one-shot the loop uses to report the result
@@ -159,7 +160,7 @@ pub(crate) fn encode_open<C: Codec>(
     open: Result<(), CloseReason>,
     codec: &C,
     value: &C::Tx,
-) -> Result<Message, Error> {
+) -> Result<Message, SendError> {
     open?;
     Ok(codec.encode(value)?)
 }
@@ -459,7 +460,7 @@ pub(crate) fn poll_recv_raw(
     inbound: &mut Inbound,
     end_slot: &EndSlot,
     cx: &mut Context<'_>,
-) -> Poll<Option<Result<DataMessage, Error>>> {
+) -> Poll<Option<Result<DataMessage, RecvError>>> {
     match inbound.channel.poll_recv(cx) {
         Poll::Ready(Some(message)) => Poll::Ready(Some(Ok(message))),
         Poll::Ready(None) => {
@@ -884,7 +885,7 @@ impl Reader<'_> {
     /// a full timeout from now, since no answer could be read meanwhile.
     fn room(
         &mut self,
-        permit: Result<mpsc::Permit<'_, DataMessage>, SendError<()>>,
+        permit: Result<mpsc::Permit<'_, DataMessage>, ChannelClosed<()>>,
         phase: ClosePhase,
     ) -> LoopState {
         self.mode = Mode::Reading;
@@ -1341,6 +1342,7 @@ fn keepalive_frames(keepalive: &Keepalive) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
 
     /// The largest `Duration` that can be added to `at` without overflowing.
     fn headroom(at: std::time::Instant) -> Duration {

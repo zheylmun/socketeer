@@ -6,7 +6,7 @@ use crate::socket_loop::{
     EndBounds, Ending, Item, SocketSink, SocketStream, answer_close, close_message, encode_open,
     until,
 };
-use crate::{CloseReason, Codec, DataMessage, DecodeError, Error};
+use crate::{CloseReason, Codec, DataMessage, DecodeError, Error, RecvError, SendError};
 
 /// Context available during the WebSocket handshake phase.
 ///
@@ -74,10 +74,10 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
     /// then recorded (see [`HandshakeContext`]), and connecting fails with it.
     ///
     /// # Errors
-    /// - [`Error::Closed`] with the recorded [`CloseReason`] once the connection has
+    /// - [`SendError::Closed`] with the recorded [`CloseReason`] once the connection has
     ///   ended (see [`HandshakeContext`]), and on every call after that
-    /// - [`Error::Encode`] with the [`EncodeError`](crate::EncodeError) [`Codec::encode`] returns, if the value does not encode while the connection is open
-    pub async fn send(&mut self, value: &C::Tx) -> Result<(), Error> {
+    /// - [`SendError::Encode`] with the [`EncodeError`](crate::EncodeError) [`Codec::encode`] returns, if the value does not encode while the connection is open
+    pub async fn send(&mut self, value: &C::Tx) -> Result<(), SendError> {
         let message = encode_open(self.check_ended(), self.codec, value)?;
         Ok(self.send_frame(message).await?)
     }
@@ -131,13 +131,13 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
     /// Receive and decode the next message using the connection's [`Codec`].
     ///
     /// The peer's Close is returned as
-    /// [`Error::Closed`] with [`CloseReason::Peer`], carrying its frame,
+    /// [`RecvError::Closed`] with [`CloseReason::Peer`], carrying its frame,
     /// whatever the codec.
     /// # Errors
-    /// - [`Error::Closed`] with the recorded [`CloseReason`] once the connection has
+    /// - [`RecvError::Closed`] with the recorded [`CloseReason`] once the connection has
     ///   ended (see [`HandshakeContext`]), and on every call after that
-    /// - [`Error::Decode`] with the [`DecodeError`](crate::DecodeError) [`Codec::decode`] returns, if the message does not decode
-    pub async fn recv(&mut self) -> Result<C::Rx, Error> {
+    /// - [`RecvError::Decode`] with the [`DecodeError`](crate::DecodeError) [`Codec::decode`] returns, if the message does not decode
+    pub async fn recv(&mut self) -> Result<C::Rx, RecvError> {
         let frame = self.recv_raw().await?;
         Ok(self.codec.decode(frame)?)
     }
@@ -166,10 +166,10 @@ impl<'a, C: Codec> HandshakeContext<'a, C> {
     /// Returns an error if a Binary message is received, or if the connection
     /// closes.
     /// # Errors
-    /// - [`Error::Closed`] with the recorded [`CloseReason`] once the connection has
+    /// - [`RecvError::Closed`] with the recorded [`CloseReason`] once the connection has
     ///   ended (see [`HandshakeContext`]), and on every call after that
-    /// - [`Error::Decode`] with [`DecodeError::UnexpectedMessage`], handing it back, if a Binary message is received
-    pub async fn recv_text(&mut self) -> Result<String, Error> {
+    /// - [`RecvError::Decode`] with [`DecodeError::UnexpectedMessage`], handing it back, if a Binary message is received
+    pub async fn recv_text(&mut self) -> Result<String, RecvError> {
         match self.recv_raw().await? {
             DataMessage::Text(text) => Ok(text.to_string()),
             binary @ DataMessage::Binary(_) => Err(DecodeError::UnexpectedMessage(binary).into()),
