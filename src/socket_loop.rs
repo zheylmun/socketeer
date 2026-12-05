@@ -99,13 +99,22 @@ impl End {
 /// buffer is full, so the frame outlives the loop if the loop is dropped.
 #[derive(Debug, Default)]
 pub(crate) struct EndSlot {
-    reason: Mutex<Option<CloseReason>>,
+    state: Mutex<SlotState>,
     held: Mutex<Option<Message>>,
 }
 
+/// What the [`EndSlot`]'s one lock guards, so a send checks both at once.
+#[derive(Debug, Default)]
+struct SlotState {
+    /// Why the connection ended, once the loop has recorded it.
+    reason: Option<CloseReason>,
+    /// A handle has begun this side's close, so nothing more may be sent.
+    closing: bool,
+}
+
 impl EndSlot {
-    fn lock(&self) -> MutexGuard<'_, Option<CloseReason>> {
-        self.reason.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn held(&self) -> MutexGuard<'_, Option<Message>> {
@@ -118,7 +127,7 @@ impl EndSlot {
     fn record(&self, reason: CloseReason, mut outgoing: mpsc::Receiver<TxChannelPayload>) {
         {
             let mut slot = self.lock();
-            slot.get_or_insert(reason);
+            slot.reason.get_or_insert(reason);
             outgoing.close();
         }
         drop(outgoing);
@@ -126,7 +135,7 @@ impl EndSlot {
 
     /// Why the connection ended, once the loop has recorded it.
     pub(crate) fn reason(&self) -> Option<CloseReason> {
-        self.lock().clone()
+        self.lock().reason.clone()
     }
 
     /// The recorded reason as an error once the connection has ended, so a
@@ -191,13 +200,9 @@ pub(crate) async fn send_confirmed(
     message: Message,
 ) -> Result<(), CloseReason> {
     let (tx, rx) = oneshot::channel::<Result<(), CloseReason>>();
-    sender
-        .send(TxChannelPayload {
-            message,
-            response_tx: Some(tx),
-        })
-        .await
-        .map_err(|_| end_slot.ended_reason())?;
+    if !enqueue(sender, end_slot, message, Some(tx)).await? {
+        return Ok(());
+    }
     if let Ok(result) = rx.await {
         return result;
     }
@@ -216,13 +221,45 @@ pub(crate) async fn send_unconfirmed(
     end_slot: &EndSlot,
     message: Message,
 ) -> Result<(), CloseReason> {
-    sender
-        .send(TxChannelPayload {
-            message,
-            response_tx: None,
-        })
+    enqueue(sender, end_slot, message, None).await.map(drop)
+}
+
+/// Queue a frame once there is room, and report whether it was queued.
+///
+/// Room comes first, so a send cancelled while it waits has begun nothing.
+/// The frame is then queued under the slot's lock, so the channel's order and
+/// this side's close agree: a frame ahead of the Close goes out, and one after
+/// it is refused here with [`CloseReason::Local`], never dropped by the loop.
+/// A Close begins this side's close; one while a close is already under way
+/// queues nothing. Once the reason is recorded, every send returns it.
+async fn enqueue(
+    sender: &mpsc::Sender<TxChannelPayload>,
+    end_slot: &EndSlot,
+    message: Message,
+    response_tx: Option<oneshot::Sender<Result<(), CloseReason>>>,
+) -> Result<bool, CloseReason> {
+    let permit = sender
+        .reserve()
         .await
-        .map_err(|_| end_slot.ended_reason())
+        .map_err(|_| end_slot.ended_reason())?;
+    let mut slot = end_slot.lock();
+    if let Some(reason) = &slot.reason {
+        return Err(reason.clone());
+    }
+    let close = is_close(&message);
+    if slot.closing {
+        return if close {
+            Ok(false)
+        } else {
+            Err(CloseReason::Local)
+        };
+    }
+    slot.closing = close;
+    permit.send(TxChannelPayload {
+        message,
+        response_tx,
+    });
+    Ok(true)
 }
 
 /// Send a close frame via the tx channel and wait for confirmation. A

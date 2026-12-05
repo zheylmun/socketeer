@@ -84,6 +84,27 @@ pub async fn control_then_silent(
     Ok(true)
 }
 
+/// How long [`slow_close_server`] takes to answer a Close.
+pub const CLOSE_REPLY_DELAY: Duration = Duration::from_millis(150);
+
+/// A live peer that reads everything and answers a Close after
+/// [`CLOSE_REPLY_DELAY`].
+///
+/// # Errors
+/// Never; the signature matches [`socketeer::get_mock_address`].
+pub async fn slow_close_server(mut ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
+    while let Some(Ok(frame)) = ws.next().await {
+        if matches!(frame, Message::Close(_)) {
+            sleep(CLOSE_REPLY_DELAY).await;
+            // Reading on drives out the close reply tungstenite queued.
+            let _ = ws.flush().await;
+            while let Some(Ok(_)) = ws.next().await {}
+            break;
+        }
+    }
+    Ok(true)
+}
+
 /// Interval between [`chatty_server`] frames.
 pub const CHATTY_PERIOD: Duration = Duration::from_millis(150);
 /// Number of frames [`chatty_server`] sends.
@@ -141,6 +162,46 @@ pub async fn ticking_slow_reader(ws: WebSocketStreamType) -> Result<bool, tungst
     while let Some(Ok(_)) = stream.next().await {
         sleep(Duration::from_millis(250)).await;
     }
+    Ok(true)
+}
+
+/// A peer that reads until this side's Close, then, after 200 ms, resets
+/// the TCP connection without answering it.
+///
+/// # Errors
+/// Never; the signature matches [`socketeer::get_mock_address`].
+///
+/// # Panics
+/// - If the mock server's stream is not plain TCP (it always is)
+pub async fn reset_after_close(ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
+    let (sink, mut stream) = ws.split();
+    while let Some(Ok(frame)) = stream.next().await {
+        if matches!(frame, Message::Close(_)) {
+            break;
+        }
+    }
+    sleep(Duration::from_millis(200)).await;
+    let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = sink.reunite(stream).unwrap().into_inner()
+    else {
+        unreachable!("the mock server accepts plain TCP")
+    };
+    let _ = tcp.set_zero_linger();
+    drop(tcp);
+    Ok(true)
+}
+
+/// How long [`late_reader`] waits before it starts reading.
+pub const LATE_READER_DELAY: Duration = Duration::from_millis(600);
+
+/// A healthy peer that starts reading only after [`LATE_READER_DELAY`],
+/// then reads everything and answers a Close.
+///
+/// # Errors
+/// Never; the signature matches [`socketeer::get_mock_address`].
+pub async fn late_reader(mut ws: WebSocketStreamType) -> Result<bool, tungstenite::Error> {
+    sleep(LATE_READER_DELAY).await;
+    // Reading on drives out the close reply tungstenite queues.
+    while let Some(Ok(_)) = ws.next().await {}
     Ok(true)
 }
 

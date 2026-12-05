@@ -1264,13 +1264,14 @@ async fn test_send_while_close_waits_reports_the_recorded_reason() {
     );
 }
 
-/// A send that fails returns only once its reason is recorded, so
-/// `close_reason` never says "still open" after it. The window is a race,
-/// so this repeats on a multi-thread runtime.
+/// A send that fails because the connection ended returns only once its
+/// reason is recorded, so `close_reason` never says "still open" after it. (A
+/// send refused because this side is closing returns `Local` at once.) The
+/// window is a race, so this repeats on a multi-thread runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_failed_send_returns_after_the_reason_is_recorded() {
-    for _ in 0..2000 {
-        let server_address = get_mock_address(support::never_reads).await;
+    for _ in 0..500 {
+        let server_address = get_mock_address(support::closes_at_once).await;
         let options = ConnectOptions::builder().no_keepalive().build();
         let socketeer: Socketeer<RawCodec> = Socketeer::connect_with_codec(
             &format!("ws://{server_address}"),
@@ -1281,9 +1282,11 @@ async fn test_failed_send_returns_after_the_reason_is_recorded() {
         .await
         .unwrap();
         let (tx, _rx) = socketeer.split();
-        tx.close().await.unwrap();
-        let sent = tx.send_raw(Message::text("late")).await;
-        assert!(sent.is_err(), "{sent:?}");
+        let sent = loop {
+            if let Err(reason) = tx.send_raw(Message::text("late")).await {
+                break reason;
+            }
+        };
         assert!(
             tx.close_reason().is_some(),
             "send returned {sent:?} before the reason was recorded"
@@ -2251,6 +2254,124 @@ async fn test_close_after_the_peer_closed_succeeds() {
     assert!(closed.is_ok(), "got {closed:?}");
 }
 
+/// A send after this side's close is refused with the reason the connection
+/// then ends with, even when the peer resets instead of answering.
+#[tokio::test]
+async fn test_send_after_close_refused_with_the_final_reason() {
+    let server_address = get_mock_address(support::reset_after_close).await;
+    let socketeer: Socketeer<RawCodec> = Socketeer::connect(&format!("ws://{server_address}"))
+        .await
+        .unwrap();
+    let (tx, mut rx) = socketeer.split();
+    tx.close().await.unwrap();
+    let refused = tx.send_raw(Message::text("after close")).await;
+    assert!(
+        matches!(refused, Err(CloseReason::Local)),
+        "got {refused:?}"
+    );
+    while let Ok(Ok(_)) = timeout(Duration::from_secs(3), rx.next_raw_message()).await {}
+    assert!(
+        matches!(rx.close_reason(), Some(CloseReason::Local)),
+        "got {:?}",
+        rx.close_reason()
+    );
+}
+
+/// A fire-and-forget send after this side's close is refused at once, as a
+/// confirmed one is, rather than queued and silently dropped.
+#[tokio::test]
+async fn test_unconfirmed_send_after_close_is_refused() {
+    let server_address = get_mock_address(support::slow_close_server).await;
+    let socketeer: Socketeer<EchoJson> = Socketeer::connect(&format!("ws://{server_address}"))
+        .await
+        .unwrap();
+    let (tx, _rx) = socketeer.split();
+    tx.close().await.unwrap();
+    let late = tx
+        .send_unconfirmed(EchoControlMessage::Message("late".into()))
+        .await;
+    assert!(
+        matches!(
+            late,
+            Err(Error::Closed {
+                reason: CloseReason::Local
+            })
+        ),
+        "got {late:?}"
+    );
+}
+
+/// A second close from a clone, while the first waits for the peer's reply,
+/// succeeds: the connection has not ended, and the close is under way.
+#[tokio::test]
+async fn test_second_close_while_closing_succeeds() {
+    let server_address = get_mock_address(support::slow_close_server).await;
+    let socketeer: Socketeer<EchoJson> = Socketeer::connect(&format!("ws://{server_address}"))
+        .await
+        .unwrap();
+    let (tx, _rx) = socketeer.split();
+    let other = tx.clone();
+    tx.close().await.unwrap();
+    let second = other.close().await;
+    assert!(second.is_ok(), "got {second:?}");
+}
+
+/// A close cancelled while it waits for room to queue its Close begins
+/// nothing: sends still go out, and a later close still closes.
+#[tokio::test]
+async fn test_cancelled_close_begins_nothing() {
+    let server_address = get_mock_address(support::late_reader).await;
+    let options = ConnectOptions::builder().no_keepalive().build();
+    let socketeer: Socketeer<EchoJson, NoopHandler, 1> =
+        Socketeer::connect_with(&format!("ws://{server_address}"), options)
+            .await
+            .unwrap();
+    let (tx, rx) = socketeer.split();
+    let sender = flood(tx.clone());
+    sleep(Duration::from_millis(150)).await;
+    sender.abort();
+    let _ = sender.await;
+    assert!(
+        timeout(Duration::from_millis(50), tx.close())
+            .await
+            .is_err(),
+        "precondition: the close waits for room behind the blocked write"
+    );
+    sleep(support::LATE_READER_DELAY * 2).await;
+    let sent = tx.send_raw(Message::text("still open")).await;
+    assert!(sent.is_ok(), "got {sent:?}");
+    let socketeer = rx.reunite(tx).unwrap();
+    let closed = timeout(Duration::from_secs(3), socketeer.close()).await;
+    assert!(matches!(closed, Ok(Ok(()))), "got {closed:?}");
+}
+
+/// A Close sent raw begins this side's close as `close` does: a later close
+/// succeeds at once, and a later send, confirmed or not, is refused.
+#[tokio::test]
+async fn test_raw_close_begins_this_sides_close() {
+    let server_address = get_mock_address(support::slow_close_server).await;
+    let socketeer: Socketeer<EchoJson> = Socketeer::connect(&format!("ws://{server_address}"))
+        .await
+        .unwrap();
+    let (tx, rx) = socketeer.split();
+    tx.send_raw(Message::Close(None)).await.unwrap();
+    let closed = tx.close().await;
+    assert!(closed.is_ok(), "got {closed:?}");
+    let late = tx
+        .send_unconfirmed(EchoControlMessage::Message("late".into()))
+        .await;
+    assert!(
+        matches!(
+            late,
+            Err(Error::Closed {
+                reason: CloseReason::Local
+            })
+        ),
+        "got {late:?}"
+    );
+    assert!(rx.close_reason().is_none(), "the peer has not answered yet");
+}
+
 /// A socket failure while this side's Close is still queued behind the
 /// failing frames is the connection's end: the stream reports it, and the
 /// close fails with it, rather than the Close that never went out.
@@ -2573,13 +2694,12 @@ fn test_a_held_frame_survives_a_runtime_shutdown() {
 
 /// Contracts 1 and 2: the reason is recorded before any channel closes, and
 /// every method returns it. A confirmed send that the loop is writing when its
-/// runtime shuts down, after a raw Close went out, must see `Local` (and
-/// `close_reason()` must already be set when the send returns). The window is
+/// runtime shuts down must see `Dropped` (and `close_reason()` must already be
+/// set when the send returns). The window is
 /// narrow, so this tries several times.
 #[test]
 fn test_a_send_in_flight_at_runtime_shutdown_reports_the_recorded_reason() {
     use std::future::Future;
-    use tokio_tungstenite::tungstenite::protocol::frame::Frame;
     let server_runtime = tokio::runtime::Runtime::new().unwrap();
     for attempt in 0..25 {
         // The mock server serves one connection at a time: one per attempt.
@@ -2594,12 +2714,7 @@ fn test_a_send_in_flight_at_runtime_shutdown_reports_the_recorded_reason() {
                 Socketeer::connect_with(&format!("ws://{server_address}"), options)
                     .await
                     .unwrap();
-            let (tx, rx) = socketeer.split();
-            // A raw close frame: this side's Close has gone out (contract 4).
-            tx.send_raw(Message::Frame(Frame::close(None)))
-                .await
-                .unwrap();
-            (tx, rx)
+            socketeer.split()
         });
         // A confirmed send awaited on another thread. The peer never reads,
         // so the loop is still inside the socket write when it is dropped.
@@ -2621,11 +2736,11 @@ fn test_a_send_in_flight_at_runtime_shutdown_reports_the_recorded_reason() {
         let (sent, seen) = waiter.join().unwrap();
         let recorded = rx.close_reason();
         assert!(
-            matches!(recorded, Some(CloseReason::Local)),
+            matches!(recorded, Some(CloseReason::Dropped)),
             "recorded {recorded:?}"
         );
         assert!(
-            seen.is_some() && matches!(sent, Err(CloseReason::Local)),
+            seen.is_some() && matches!(sent, Err(CloseReason::Dropped)),
             "attempt {attempt}: the send returned {sent:?} while close_reason() was {seen:?}; \
              the recorded reason is {recorded:?}"
         );

@@ -24,7 +24,9 @@ pub enum Error {
     /// [`CloseReason::Socket`].
     #[error("WebSocket connect failed")]
     Connect(#[source] tungstenite::Error),
-    /// The connection has ended, as [`CloseReason`] sets out.
+    /// The connection has ended, as [`CloseReason`] sets out. A send after this side's
+    /// close returns it at once, with [`CloseReason::Local`], while the
+    /// connection is still closing.
     #[error("WebSocket closed")]
     Closed {
         /// Why the connection ended.
@@ -59,7 +61,8 @@ pub enum CloseReason {
     /// This side closed it: a Close from this side went out, by any path
     /// (such as [`Socketeer::close`](crate::Socketeer::close) or
     /// [`SocketeerTx::close`](crate::SocketeerTx::close)), whatever happened
-    /// while it waited for the peer's.
+    /// while it waited for the peer's. A send refused once this side has
+    /// begun closing carries it too.
     Local,
     /// The peer closed it before this side's Close went out.
     #[non_exhaustive]
